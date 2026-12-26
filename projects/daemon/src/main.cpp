@@ -2483,7 +2483,7 @@ static void handleAppletMessages() {
         startSleepSequence("applet-sleep");
         break;
 
-        case 26:
+        case 26: {
         switchu::FileLog::log("[ae] -> Wakeup");
         g_batteryRefreshPending.store(true);
         // True lock: with Lock Screen on (or PlayGuard parental lockout), never
@@ -2543,6 +2543,7 @@ static void handleAppletMessages() {
             daemon::menu_la::launch(smi::MenuStartMode::MainMenu, buildSystemStatus());
         }
         break;
+        }
 
         case AppletMessage_OperationModeChanged: {
             // Live dock/undock: tell the menu so it can resize its VI layer.

@@ -11321,6 +11321,12 @@ void WiiUMenuApp::onUpdate(float dt) {
                 m_sleepHoldSec = 0.f;
                 DebugLog::log("[lock] sleep: hold done, stopping presents");
                 app().setSleeping(true);
+                // The daemon intentionally skips appletStartSleepSequence on
+                // AppletMessage_Sleep (it must not race our Lock-view handoff).
+                // Drive the sleep transition here, after presents have stopped,
+                // so Horizon sees a quiet applet with no concurrent hid churn.
+                Result sleepRc = appletStartSleepSequence(true);
+                DebugLog::log("[power] appletStartSleepSequence rc=0x%X (after hold)", sleepRc);
             }
             return;
         }
@@ -11374,6 +11380,8 @@ void WiiUMenuApp::enterSystemSleep() {
     // Stop presenting. A loop that keeps submitting frames never lets the
     // console settle into its low-power sleep state.
     app().setSleeping(true);
+    Result sleepRc = appletStartSleepSequence(true);
+    DebugLog::log("[power] appletStartSleepSequence rc=0x%X (no-hold)", sleepRc);
 }
 
 void WiiUMenuApp::leaveSystemSleep() {

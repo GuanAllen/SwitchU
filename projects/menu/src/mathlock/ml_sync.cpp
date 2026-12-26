@@ -228,6 +228,12 @@ int tcpOpen() {
     for (int attempt = 1; attempt <= 4; ++attempt) {
         fd = socket(AF_INET, SOCK_STREAM, 0);
         if (fd >= 0) break;
+        // Theme Shop tears down its HTTP runtime on failure; if bsd was exited
+        // underneath us, re-initialize before giving up on this heartbeat.
+        if (attempt == 2) {
+            g.sock_ok = false;
+            initNet();
+        }
         svcSleepThread(120000000ULL);
     }
     if (fd < 0) return -1;
@@ -784,18 +790,22 @@ int uploadLogIfChanged(uint32_t tick) {
 /* ---------------- worker thread ---------------- */
 
 // Same init path the Theme Shop already uses inside this applet
-// (nifm user service + socketInitializeDefault). Kept idempotent so the
-// 15 s retry loop cannot trip over "already initialized" results.
+// (nifm user service + socketInitializeDefault). Both libnx service guards
+// return LibnxError_AlreadyInitialized (0xF59 = MAKERESULT(345, 7)) when
+// another component in this process already owns the runtime; in that case
+// the sockets/nifm are usable and treating it as a failure kept the sync
+// worker permanently stuck before its first heartbeat.
+constexpr Result kLibnxAlreadyInitialized = MAKERESULT(345, 7);
 bool initNet() {
     if (!g.nifm_ok) {
         Result nrc = nifmInitialize(NifmServiceType_User);
-        g.nifm_ok = R_SUCCEEDED(nrc);
         g.init_nrc = nrc;
+        g.nifm_ok = R_SUCCEEDED(nrc) || nrc == kLibnxAlreadyInitialized;
     }
     if (g.sock_ok) return true;
     Result src = socketInitializeDefault();
-    g.sock_ok = R_SUCCEEDED(src);
     g.init_src = src;
+    g.sock_ok = R_SUCCEEDED(src) || src == kLibnxAlreadyInitialized;
     return g.sock_ok;
 }
 
@@ -828,18 +838,32 @@ void requestSavedWifi() {
     Result rc = nifmCreateRequest(&req, true);
     syncLog("nifm request create rc=0x%08x", static_cast<unsigned>(rc));
     if (R_FAILED(rc)) return;
-    // IRequest cmd 11 = SetConnectionConfirmationOption; 2 = local network,
-    // skip the internet reachability check (no Nintendo conntest).
+    // IRequest cmd 11 = SetConnectionConfirmationOption; 2 = NotRequired:
+    // join the saved LAN profile without running Nintendo's conntest.
     u8 localOnly = 2;
     serviceAssumeDomain(&req.s);
     Result orc = serviceDispatchIn(&req.s, 11, localOnly);
     if (R_FAILED(orc))
         syncLog("nifm request local-only opt rc=0x%08x", static_cast<unsigned>(orc));
+    // Never let a submitted request survive system sleep: an active nifm
+    // request left behind on sleep/wake can hang the console on wake.
+    Result krc = nifmRequestSetKeptInSleep(&req, false);
+    if (R_FAILED(krc))
+        syncLog("nifm request kept-in-sleep rc=0x%08x", static_cast<unsigned>(krc));
     rc = nifmRequestSubmit(&req);
     syncLog("nifm request submit rc=0x%08x", static_cast<unsigned>(rc));
     if (R_SUCCEEDED(rc)) {
-        for (int i = 0; i < 100; ++i) { // at most 20 s
+        bool up = false;
+        for (int i = 0; i < 75; ++i) { // at most 15 s
             svcSleepThread(200000000ULL);
+            u32 cur = 0;
+            if (R_SUCCEEDED(nifmGetCurrentIpAddress(&cur)) && cur != 0) {
+                up = true;
+                syncLog("nifm request link up ip=%u.%u.%u.%u after=%dms",
+                        cur & 0xff, (cur >> 8) & 0xff, (cur >> 16) & 0xff, (cur >> 24) & 0xff,
+                        (i + 1) * 200);
+                break;
+            }
             NifmRequestState st = NifmRequestState_Invalid;
             nifmGetRequestState(&req, &st);
             if (st != NifmRequestState_OnHold && st != NifmRequestState_Unknown1) {
@@ -848,9 +872,13 @@ void requestSavedWifi() {
                         static_cast<int>(st), static_cast<unsigned>(rr), (i + 1) * 200);
                 break;
             }
-            if (i == 99)
-                syncLog("nifm request still pending after 20s");
+            if (i == 74)
+                syncLog("nifm request still pending after 15s");
         }
+        // Always cancel before close: nifmRequestClose() only drops our
+        // handles, it does not withdraw a submitted request.
+        Result crc = nifmRequestCancel(&req);
+        syncLog("nifm request cancel rc=0x%08x link_up=%d", static_cast<unsigned>(crc), up ? 1 : 0);
     }
     nifmRequestClose(&req);
 }

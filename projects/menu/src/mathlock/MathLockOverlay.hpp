@@ -103,6 +103,7 @@ private:
 
     bool m_active = false;
     bool m_resume = false;
+    bool m_parentUnlocked = false; // passed via parent PIN -> no auto-lock budget
     Phase m_phase = Phase::Answering;
     MlConfig m_cfg{};
     MlRuntime m_rt{};

@@ -22,6 +22,10 @@ constexpr const char* kFeaturesPath = "sdmc:/config/mathlock/features.ini";
 constexpr const char* kTracePath  = "sdmc:/config/mathlock/boot_trace.log";
 constexpr const char* kLedgerPath = "sdmc:/config/mathlock/ledger.jsonl";
 constexpr const char* kNotePath   = "sdmc:/config/mathlock/ota_note.txt";
+// Play budget handoff to the daemon: written on every mathlock pass, polled by
+// the sysmodule which suspends the running title once the granted minutes are
+// used up. Parent-PIN unlock removes it (no auto-lock for that session).
+constexpr const char* kPlayBudgetPath = "sdmc:/config/mathlock/playtime.ini";
 constexpr const char* kBankDir    = "sdmc:/config/mathlock/";
 
 // Answering screen geometry (1280x720 reference): question card on top, the
@@ -59,6 +63,42 @@ const char* const kPetCnNames[ML_PET_SPRITE_COUNT] = {
     "可达鸭", "卡比兽", "梦幻", "妙蛙草", "火恐龙", "卡咪龟", "雷丘", "水伊布",
     "雷伊布", "火伊布", "妙蛙花", "喷火龙", "水箭龟", "超梦"
 };
+
+/// Hands the granted play minutes to the daemon. seq increments on every pass
+/// so the sysmodule can tell a fresh grant from the one it already consumed.
+void writePlayBudget(uint16_t minutes) {
+    uint32_t seq = 0;
+    if (FILE* f = std::fopen(kPlayBudgetPath, "rb")) {
+        char buf[96] = {0};
+        if (std::fgets(buf, sizeof(buf), f)) {
+            const char* p = std::strstr(buf, "seq=");
+            if (p) seq = static_cast<uint32_t>(std::strtoul(p + 4, nullptr, 10));
+        }
+        std::fclose(f);
+    }
+    ++seq;
+    char body[64];
+    std::snprintf(body, sizeof(body), "seq=%u\nminutes=%u\n",
+                  static_cast<unsigned>(seq), static_cast<unsigned>(minutes));
+    const std::string tmp = std::string(kPlayBudgetPath) + ".tmp";
+    FILE* f = std::fopen(tmp.c_str(), "wb");
+    if (f) {
+        std::fputs(body, f);
+        std::fclose(f);
+        std::remove(kPlayBudgetPath);
+        if (std::rename(tmp.c_str(), kPlayBudgetPath) == 0) return;
+        std::remove(tmp.c_str());
+    }
+    // sdmc fallback: direct rewrite so the grant is never silently skipped.
+    if (FILE* d = std::fopen(kPlayBudgetPath, "wb")) {
+        std::fputs(body, d);
+        std::fclose(d);
+    }
+}
+
+void clearPlayBudget() {
+    std::remove(kPlayBudgetPath);
+}
 
 /// Unbuffered append trace on the SD card: written with fflush+close on every
 /// call so a hard crash still leaves the last reached milestone on disk.
@@ -219,6 +259,7 @@ bool MathLockOverlay::begin(bool resumeIntent) {
     if (m_active) return true;
     loadFeatures();
     m_traceFirstRender = false;
+    m_parentUnlocked = false;
     bootTrace("begin enter resume=%d pet=%d sync=%d", resumeIntent ? 1 : 0,
               m_featPet ? 1 : 0, m_featSync ? 1 : 0);
     if (ml_config_load(&m_cfg, kConfigPath) != 0) return false;
@@ -456,6 +497,18 @@ void MathLockOverlay::finish(bool ok) {
     m_input.clear();
     if (!ok) return;
     const bool resume = m_resume;
+    if (m_parentUnlocked) {
+        // Parent PIN bypass: no auto-lock budget for this session.
+        clearPlayBudget();
+        bootTrace("budget: cleared (parent unlock)");
+    } else {
+        const uint16_t base = ml_play_minutes_for_correct(
+            &m_cfg, static_cast<uint32_t>(m_correct));
+        const uint32_t penalty = static_cast<uint32_t>(m_wrong) * m_cfg.wrong_penalty_minutes;
+        const uint16_t granted = base > penalty ? static_cast<uint16_t>(base - penalty) : 1;
+        writePlayBudget(granted);
+        bootTrace("budget: granted %u min", static_cast<unsigned>(granted));
+    }
     DebugLog::log("[mathlock] gate passed resume=%d", resume ? 1 : 0);
     bootTrace("gate passed resume=%d sync=%d", resume ? 1 : 0, m_featSync ? 1 : 0);
     // Background NAS sync (heartbeat + ledger + downlink + menu OTA) starts
@@ -487,6 +540,7 @@ void MathLockOverlay::submitParentPin() {
     }
     const uint32_t h = ml_config_hash_passcode(m_input.c_str());
     if (m_cfg.passcode_hash != 0 && h == m_cfg.passcode_hash) {
+        m_parentUnlocked = true;
         finish(true);
         return;
     }

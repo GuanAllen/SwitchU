@@ -1819,6 +1819,87 @@ static void honorPlayTimerTick() {
     requestParentalLock("play-timer");
 }
 
+// ---------------------------------------------------------------------------
+// MathLock play budget: the menu grants N minutes every time the quiz is
+// passed (sdmc:/config/mathlock/playtime.ini). Count real foreground play time
+// and, once it runs out, suspend the title and show the Lock screen again so
+// the next session has to be earned with another round. Parent-PIN unlock
+// removes the file, which disarms this timer entirely.
+// ---------------------------------------------------------------------------
+static constexpr const char* kPlayBudgetPath = "sdmc:/config/mathlock/playtime.ini";
+static constexpr uint64_t kBudgetPollNs = 2'000'000'000ULL;
+static constexpr uint64_t kBudgetStepClampNs = 6'000'000'000ULL;
+static uint64_t g_lastBudgetPollTick = 0;
+static uint64_t g_budgetGrantNs = 0;
+static uint64_t g_budgetPlayedNs = 0;
+static char g_budgetSig[128] = {};
+static bool g_budgetLockFired = false;
+
+static void disarmPlayBudget() {
+    g_budgetGrantNs = 0;
+    g_budgetPlayedNs = 0;
+    g_budgetSig[0] = '\0';
+    g_budgetLockFired = false;
+}
+
+static void honorMathBudgetTick() {
+    if (g_powerSequenceStarted.load())
+        return;
+
+    const uint64_t now = armGetSystemTick();
+    if (g_lastBudgetPollTick != 0
+        && armTicksToNs(now - g_lastBudgetPollTick) < kBudgetPollNs)
+        return;
+    const uint64_t deltaNs =
+        g_lastBudgetPollTick != 0 ? armTicksToNs(now - g_lastBudgetPollTick) : 0;
+    g_lastBudgetPollTick = now;
+
+    char sig[128] = {};
+    uint32_t minutes = 0;
+    if (FILE* f = std::fopen(kPlayBudgetPath, "rb")) {
+        char buf[112] = {};
+        const size_t n = std::fread(buf, 1, sizeof(buf) - 1, f);
+        std::fclose(f);
+        buf[n] = '\0';
+        std::snprintf(sig, sizeof(sig), "%s", buf);
+        if (const char* p = std::strstr(buf, "minutes="))
+            minutes = static_cast<uint32_t>(std::strtoul(p + 8, nullptr, 10));
+    }
+    if (!sig[0] || minutes == 0) {
+        if (g_budgetGrantNs != 0)
+            switchu::FileLog::log("[budget] no grant file — auto-lock disarmed");
+        disarmPlayBudget();
+        return;
+    }
+    if (std::strcmp(sig, g_budgetSig) != 0) {
+        std::snprintf(g_budgetSig, sizeof(g_budgetSig), "%s", sig);
+        g_budgetGrantNs = static_cast<uint64_t>(minutes) * 60ULL * 1'000'000'000ULL;
+        g_budgetPlayedNs = 0;
+        g_budgetLockFired = false;
+        switchu::FileLog::log("[budget] new grant %u min", minutes);
+    }
+    if (g_budgetLockFired || g_budgetGrantNs == 0) return;
+    if (!(daemon::app::isRunning() && daemon::app::hasForeground())) return;
+
+    // Clamp the sample: a sleep/suspend gap must not be billed as play time.
+    const uint64_t step = deltaNs > kBudgetStepClampNs ? kBudgetStepClampNs : deltaNs;
+    g_budgetPlayedNs += step;
+    if (g_budgetPlayedNs < g_budgetGrantNs) return;
+
+    g_budgetLockFired = true;
+    switchu::FileLog::log("[budget] time up (%u min played) — locking game",
+                          static_cast<unsigned>(g_budgetGrantNs / 60'000'000'000ULL));
+    if (g_pendingHomeMenuLaunch) return;
+    if (!takeForegroundFromRunningApp("play-budget"))
+        appletRequestToGetForeground();
+    g_pendingHomeMenuLaunch = true;
+    g_pendingHomeMenuSource = "play-budget";
+    g_pendingHomeMenuStartedAt = armGetSystemTick();
+    g_pendingHomeMenuMode = smi::MenuStartMode::LockScreen;
+    g_pendingHomeMenuLockWake = 1;
+    armCatalogHold(kCatalogHoldAfterHomeNs);
+}
+
 static Result startControlCacheWorker();
 static void stopControlCacheWorker();
 static Result startEventManager();
@@ -3569,6 +3650,7 @@ static void mainLoop() {
         return;
 
     honorPlayTimerTick();
+    honorMathBudgetTick();
 
     bool didWork = false;
 

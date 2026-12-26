@@ -872,6 +872,82 @@ void uploadCrashReportIfAny(uint32_t tick) {
     }
 }
 
+// FileLog rotates menu.log / daemon.log to <tag>-<timestamp>.log on every
+// launch, so the log from just before a crash/sleep hang is sitting in an
+// archive once the menu restarts. Upload the 2 newest archives per tag so the
+// previous session's tail is always readable remotely without pulling the SD.
+char s_uploadedArchives[8][128] = {};
+int  s_uploadedArchiveCount = 0;
+
+bool wasArchiveUploaded(const char* name) {
+    for (int i = 0; i < s_uploadedArchiveCount; ++i)
+        if (std::strcmp(s_uploadedArchives[i], name) == 0) return true;
+    return false;
+}
+
+void markArchiveUploaded(const char* name) {
+    if (s_uploadedArchiveCount >= 8) {
+        std::memmove(s_uploadedArchives, s_uploadedArchives + 1,
+                     sizeof(s_uploadedArchives) - sizeof(s_uploadedArchives[0]));
+        --s_uploadedArchiveCount;
+    }
+    std::strncpy(s_uploadedArchives[s_uploadedArchiveCount], name, 127);
+    s_uploadedArchives[s_uploadedArchiveCount][127] = '\0';
+    ++s_uploadedArchiveCount;
+}
+
+void uploadArchivedLogs(uint32_t tick) {
+    if (tick % 10 != 0) return;
+    DIR* d = opendir("/sdmc/config/SwitchU");
+    if (!d) d = opendir("sdmc:/config/SwitchU");
+    if (!d) return;
+    char found[8][128] = {};
+    int n = 0;
+    struct dirent* e = nullptr;
+    while ((e = readdir(d)) != nullptr && n < 8) {
+        const char* nm = e->d_name;
+        bool isMenu = std::strncmp(nm, "menu-", 5) == 0;
+        bool isDaemon = std::strncmp(nm, "daemon-", 7) == 0;
+        if (!isMenu && !isDaemon) continue;
+        size_t len = std::strlen(nm);
+        if (len < 12 || len >= sizeof(found[0])) continue;
+        if (std::strcmp(nm + len - 4, ".log") != 0) continue;
+        std::strcpy(found[n++], nm);
+    }
+    closedir(d);
+    for (int i = 0; i < n; ++i)
+        for (int j = i + 1; j < n; ++j)
+            if (std::strcmp(found[j], found[i]) > 0) {
+                char tmp[128];
+                std::strcpy(tmp, found[i]);
+                std::strcpy(found[i], found[j]);
+                std::strcpy(found[j], tmp);
+            }
+    int menuCnt = 0, daemonCnt = 0;
+    for (int i = 0; i < n && (menuCnt < 2 || daemonCnt < 2); ++i) {
+        const bool isMenu = found[i][0] == 'm';
+        if (isMenu ? menuCnt >= 2 : daemonCnt >= 2) continue;
+        const int idx = isMenu ? ++menuCnt : ++daemonCnt;
+        if (wasArchiveUploaded(found[i])) continue;
+        char path[256];
+        std::snprintf(path, sizeof(path), "sdmc:/config/SwitchU/%s", found[i]);
+        uint64_t sz = fileSize(path);
+        if (sz == 0) continue;
+        FILE* f = std::fopen(path, "rb");
+        if (!f) continue;
+        size_t want = sz > sizeof(g.body) ? sizeof(g.body) : static_cast<size_t>(sz);
+        if (std::fseek(f, static_cast<long>(sz - want), SEEK_SET) != 0) { std::fclose(f); continue; }
+        size_t got = std::fread(g.body, 1, want, f);
+        std::fclose(f);
+        if (got == 0) continue;
+        char q[128];
+        std::snprintf(q, sizeof(q), "/api/v1/device/log?name=%s-prev%d",
+                      isMenu ? "switchu-menu" : "switchu-daemon", idx);
+        if (httpPostRaw(q, "text/plain; charset=utf-8", g.body, got) == 0)
+            markArchiveUploaded(found[i]);
+    }
+}
+
 /* ---------------- worker thread ---------------- */
 
 // Same init path the Theme Shop already uses inside this applet
@@ -1055,6 +1131,7 @@ void workerMain() {
                 drainLedger();
                 uploadLogIfChanged(tick);
                 uploadCrashReportIfAny(tick);
+                uploadArchivedLogs(tick);
             }
         }
         } // !g_systemAsleep

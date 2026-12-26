@@ -135,12 +135,7 @@ int ml_config_load(MlConfig *cfg, const char *ini_path) {
     return 0;
 }
 
-int ml_config_save(const MlConfig *cfg, const char *ini_path) {
-    char tmp[ML_PATH_MAX];
-    int n = snprintf(tmp, sizeof(tmp), "%s.tmp", ini_path);
-    if (n < 0 || (size_t)n >= sizeof(tmp)) return -1;
-    FILE *f = fopen(tmp, "w");
-    if (!f) return -1;
+static void write_config(FILE *f, const MlConfig *cfg) {
     fprintf(f, "[general]\n"
                "enabled=%s\n"
                "grade=%u\n"
@@ -171,8 +166,25 @@ int ml_config_save(const MlConfig *cfg, const char *ini_path) {
             (unsigned)cfg->stars_per_day_cap, cfg->pet_unlock_all ? "true" : "false",
             (unsigned)cfg->pet_species, (unsigned)cfg->subject_mask,
             (unsigned)cfg->passcode_hash, (unsigned)cfg->seed);
+}
+
+int ml_config_save(const MlConfig *cfg, const char *ini_path) {
+    char tmp[ML_PATH_MAX];
+    int n = snprintf(tmp, sizeof(tmp), "%s.tmp", ini_path);
+    if (n < 0 || (size_t)n >= sizeof(tmp)) return -1;
+    FILE *f = fopen(tmp, "w");
+    if (!f) return -1;
+    write_config(f, cfg);
     if (fclose(f) != 0) { remove(tmp); return -1; }
-    if (rename(tmp, ini_path) != 0) { remove(tmp); return -1; }
+    /* sdmc refuses rename() onto an existing file: drop the old file first,
+     * then rewrite in place if the rename still fails. */
+    remove(ini_path);
+    if (rename(tmp, ini_path) == 0) return 0;
+    remove(tmp);
+    f = fopen(ini_path, "w");
+    if (!f) return -1;
+    write_config(f, cfg);
+    if (fclose(f) != 0) return -1;
     return 0;
 }
 

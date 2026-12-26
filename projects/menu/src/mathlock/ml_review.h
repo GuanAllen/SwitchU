@@ -14,6 +14,9 @@ typedef struct {
     char    prompt[ML_PROMPT_MAX];
     int32_t answer;
     uint8_t wrong_count;
+    uint8_t answer_type; /* MlAnswerType (0 = numeric pad, 1 = 4 choices) */
+    uint8_t subject;     /* MlSubject, 0 = unknown */
+    char    options[4][ML_OPT_MAX]; /* only meaningful for choice questions */
 } MlReviewItem;
 
 typedef struct {

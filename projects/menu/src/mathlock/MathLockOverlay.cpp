@@ -44,6 +44,30 @@ constexpr float kPanelW = 220.f;
 constexpr float kPanelH = 350.f;
 constexpr float kFeedbackY = 636.f;
 
+// Parent settings menu geometry (1280x720 reference).
+constexpr float kMenuX = 150.f;
+constexpr float kMenuY0 = 118.f;
+constexpr float kMenuRowH = 38.f;
+constexpr float kMenuW = 980.f;
+
+enum ParentRow {
+    PR_UNLOCK = 0,
+    PR_PIN,
+    PR_QUESTIONS,
+    PR_MIN_CORRECT,
+    PR_PLAY_MIN,
+    PR_BONUS,
+    PR_WAKE_LOCK,
+    PR_SUBJ_MATH,
+    PR_SUBJ_CHINESE,
+    PR_SUBJ_ENGLISH,
+    PR_SUBJ_SCIENCE,
+    PR_PET_ALL,
+    PR_CLEAR_PIN,
+    PR_BACK,
+    PR_COUNT
+};
+
 const nxui::Color kBgTop(0.055f, 0.085f, 0.155f, 0.97f);
 const nxui::Color kBgBottom(0.02f, 0.03f, 0.055f, 0.97f);
 const nxui::Color kCard(0.095f, 0.12f, 0.17f, 0.97f);
@@ -314,6 +338,12 @@ bool MathLockOverlay::begin(bool resumeIntent, bool afterWake) {
     m_toast.clear();
     m_toastLeft = 0.f;
     m_shake = 0.f;
+    m_qIsReview = false;
+    m_dexIndex = currentPetSpecies();
+    m_listSel = 0;
+    m_reviewIdx = 0;
+    m_reviewFbLeft = 0.f;
+    m_menuSel = 0;
     // One-shot note left by the background OTA downloader ("reboot to apply").
     if (FILE* nf = std::fopen(kNotePath, "rb")) {
         char note[128] = {0};
@@ -500,6 +530,18 @@ void MathLockOverlay::appendLedger(const char* event, int delta, const MlQuestio
 void MathLockOverlay::startRound() {
     const uint64_t now = nowNs();
     ml_challenge_begin(&m_rt, &m_cfg, now);
+    // Up to 3 wrong-answer review items open the round (round-robin). They are
+    // counted as normal questions; answering one right frees it from the book.
+    m_rt.review_slot_count = 0;
+    if (m_book.count > 0) {
+        MlQuestion rv[ML_REVIEW_PER_ROUND];
+        const uint8_t rn = ml_review_take(&m_book, ML_REVIEW_PER_ROUND, rv, m_cfg.grade);
+        for (uint8_t i = 0; i < rn; i++) m_rt.review_slots[i] = rv[i];
+        m_rt.review_slot_count = rn;
+        ml_review_save(&m_book, kReviewPath);
+        bootTrace("review slots=%u total=%u", static_cast<unsigned>(rn),
+                  static_cast<unsigned>(m_book.count));
+    }
     m_correct = 0;
     m_wrong = 0;
     m_answered = 0;
@@ -516,6 +558,8 @@ void MathLockOverlay::startRound() {
 }
 
 void MathLockOverlay::refreshQuestion() {
+    m_qIsReview = m_rt.review_slot_count > 0 &&
+                  (m_rt.correct + m_rt.wrong) < m_rt.review_slot_count;
     ml_question_for_app(&m_q, &m_cfg, &m_rt, kBankDir);
     m_input.clear();
     m_padFocus = 11;
@@ -553,16 +597,20 @@ void MathLockOverlay::finish(bool ok) {
 }
 
 void MathLockOverlay::openParentGate() {
-    if (m_cfg.passcode_hash == 0) {
-        showToast("还没有设置家长密码", 1.6f);
-        return;
-    }
-    m_phase = Phase::ParentPin;
     m_phaseTimer = 0.f;
     m_input.clear();
     m_padFocus = 11;
     m_toast.clear();
     m_toastLeft = 0.f;
+    if (m_cfg.passcode_hash == 0) {
+        // First use: ask the parent to pick a PIN instead of refusing.
+        m_phase = Phase::ParentSetup;
+        m_pinStage = 0;
+        m_pinChange = false;
+        m_pinFirst.clear();
+        return;
+    }
+    m_phase = Phase::ParentPin;
 }
 
 void MathLockOverlay::submitParentPin() {
@@ -572,14 +620,497 @@ void MathLockOverlay::submitParentPin() {
     }
     const uint32_t h = ml_config_hash_passcode(m_input.c_str());
     if (m_cfg.passcode_hash != 0 && h == m_cfg.passcode_hash) {
-        m_parentUnlocked = true;
-        finish(true);
+        bootTrace("parent pin ok -> settings");
+        openParentMenu();
         return;
     }
     showToast("家长密码不正确", 1.4f);
     m_shake = 1.f;
     m_input.clear();
     if (m_onSfx) m_onSfx(false);
+}
+
+void MathLockOverlay::saveConfig() {
+    if (ml_config_save(&m_cfg, kConfigPath) != 0)
+        DebugLog::log("[mathlock] config save failed");
+}
+
+void MathLockOverlay::submitPinEntry() {
+    if (m_input.size() < 4) {
+        showToast("密码至少 4 位数字", 1.5f);
+        m_shake = 1.f;
+        return;
+    }
+    if (m_pinStage == 0) {
+        m_pinFirst = m_input;
+        m_input.clear();
+        m_pinStage = 1;
+        showToast("请再输入一次确认", 1.4f);
+        return;
+    }
+    if (m_input != m_pinFirst) {
+        showToast("两次输入不一致，请重新设置", 1.8f);
+        m_shake = 1.f;
+        m_pinStage = 0;
+        m_pinFirst.clear();
+        m_input.clear();
+        if (m_onSfx) m_onSfx(false);
+        return;
+    }
+    m_cfg.passcode_hash = ml_config_hash_passcode(m_input.c_str());
+    saveConfig();
+    bootTrace("pin saved len=%u change=%d", static_cast<unsigned>(m_input.size()),
+              m_pinChange ? 1 : 0);
+    m_input.clear();
+    m_padFocus = 11;
+    m_pinFirst.clear();
+    m_pinStage = 0;
+    if (m_onSfx) m_onSfx(true);
+    if (m_pinChange) {
+        m_phase = Phase::ParentMenu;
+        showToast("家长密码已修改", 1.6f);
+    } else {
+        m_phase = Phase::Answering;
+        showToast("家长密码已设置，下次可从「家长」进入设置", 2.4f);
+    }
+}
+
+/* ---------------- Parent settings ---------------- */
+
+void MathLockOverlay::openParentMenu() {
+    m_phase = Phase::ParentMenu;
+    m_menuSel = 0;
+    m_phaseTimer = 0.f;
+    m_input.clear();
+    m_padFocus = 11;
+    m_toast.clear();
+    m_toastLeft = 0.f;
+    bootTrace("parent menu open");
+}
+
+const char* MathLockOverlay::parentRowLabel(int row) const {
+    switch (row) {
+    case PR_UNLOCK:        return "家长解锁（跳过答题，本次不自动锁定）";
+    case PR_PIN:           return "修改家长密码";
+    case PR_QUESTIONS:     return "每轮答题数";
+    case PR_MIN_CORRECT:   return "至少答对题数";
+    case PR_PLAY_MIN:      return "基础游戏时长";
+    case PR_BONUS:         return "每多答对一题奖励";
+    case PR_WAKE_LOCK:     return "休眠唤醒后重新答题";
+    case PR_SUBJ_MATH:     return "包含数学";
+    case PR_SUBJ_CHINESE:  return "包含语文";
+    case PR_SUBJ_ENGLISH:  return "包含英语";
+    case PR_SUBJ_SCIENCE:  return "包含百科";
+    case PR_PET_ALL:       return "喂食解锁全部伙伴";
+    case PR_CLEAR_PIN:     return "清除家长密码";
+    case PR_BACK:          return "返回";
+    default:               return "";
+    }
+}
+
+std::string MathLockOverlay::parentRowValue(int row) const {
+    char buf[64];
+    switch (row) {
+    case PR_UNLOCK:      return "按 A 解锁";
+    case PR_PIN:         return "按 A 修改";
+    case PR_QUESTIONS:
+        std::snprintf(buf, sizeof(buf), "%u 题", static_cast<unsigned>(m_cfg.questions_per_unlock));
+        return buf;
+    case PR_MIN_CORRECT:
+        std::snprintf(buf, sizeof(buf), "%u 题", static_cast<unsigned>(m_cfg.min_correct_to_play));
+        return buf;
+    case PR_PLAY_MIN:
+        std::snprintf(buf, sizeof(buf), "%u 分钟", static_cast<unsigned>(m_cfg.play_minutes));
+        return buf;
+    case PR_BONUS:
+        std::snprintf(buf, sizeof(buf), "%u 分钟", static_cast<unsigned>(m_cfg.bonus_minutes_per_correct));
+        return buf;
+    case PR_WAKE_LOCK:   return m_cfg.lock_on_wake ? "开" : "关";
+    case PR_SUBJ_MATH:   return (m_cfg.subject_mask & 1u) ? "开" : "关";
+    case PR_SUBJ_CHINESE:return (m_cfg.subject_mask & 2u) ? "开" : "关";
+    case PR_SUBJ_ENGLISH:return (m_cfg.subject_mask & 4u) ? "开" : "关";
+    case PR_SUBJ_SCIENCE:return (m_cfg.subject_mask & 8u) ? "开" : "关";
+    case PR_PET_ALL:     return m_cfg.pet_unlock_all ? "开" : "关";
+    case PR_CLEAR_PIN:   return "按 A 清除";
+    case PR_BACK:        return "";
+    default:             return "";
+    }
+}
+
+void MathLockOverlay::adjustParentMenu(int dir) {
+    if (dir == 0) return;
+    bool changed = true;
+    switch (m_menuSel) {
+    case PR_QUESTIONS: {
+        int v = static_cast<int>(m_cfg.questions_per_unlock) + dir;
+        v = std::clamp(v, 1, 10);
+        m_cfg.questions_per_unlock = static_cast<uint8_t>(v);
+        if (m_cfg.min_correct_to_play > m_cfg.questions_per_unlock)
+            m_cfg.min_correct_to_play = m_cfg.questions_per_unlock;
+        break;
+    }
+    case PR_MIN_CORRECT: {
+        int v = static_cast<int>(m_cfg.min_correct_to_play) + dir;
+        v = std::clamp(v, 1, static_cast<int>(m_cfg.questions_per_unlock));
+        m_cfg.min_correct_to_play = static_cast<uint8_t>(v);
+        break;
+    }
+    case PR_PLAY_MIN: {
+        int v = static_cast<int>(m_cfg.play_minutes) + dir * 5;
+        v = std::clamp(v, 5, 120);
+        m_cfg.play_minutes = static_cast<uint16_t>(v);
+        break;
+    }
+    case PR_BONUS: {
+        int v = static_cast<int>(m_cfg.bonus_minutes_per_correct) + dir;
+        v = std::clamp(v, 0, 10);
+        m_cfg.bonus_minutes_per_correct = static_cast<uint8_t>(v);
+        break;
+    }
+    case PR_WAKE_LOCK:
+        m_cfg.lock_on_wake = m_cfg.lock_on_wake ? 0 : 1;
+        break;
+    case PR_SUBJ_MATH:
+    case PR_SUBJ_CHINESE:
+    case PR_SUBJ_ENGLISH:
+    case PR_SUBJ_SCIENCE: {
+        const uint8_t bit = static_cast<uint8_t>(1u << (m_menuSel - PR_SUBJ_MATH));
+        const uint8_t mask = static_cast<uint8_t>(m_cfg.subject_mask ^ bit);
+        if (mask == 0) {
+            showToast("至少要保留一个科目", 1.5f);
+            changed = false;
+            break;
+        }
+        m_cfg.subject_mask = mask;
+        break;
+    }
+    case PR_PET_ALL: {
+        const int enabled = m_cfg.pet_unlock_all ? 0 : 1;
+        if (m_featPet) {
+            ml_pet_set_unlock_all(&m_pet, enabled);
+            if (m_pet.selected >= m_pet.unlocked_count)
+                m_pet.selected = static_cast<uint8_t>(m_pet.unlocked_count - 1);
+            savePet();
+            m_dexIndex = currentPetSpecies();
+        }
+        m_cfg.pet_unlock_all = static_cast<uint8_t>(enabled);
+        showToast(enabled ? "已解锁全部伙伴" : "已恢复按喂食解锁", 1.6f);
+        break;
+    }
+    default:
+        changed = false;
+        break;
+    }
+    if (changed) {
+        saveConfig();
+        bootTrace("cfg q=%u min=%u play=%u bonus=%u wake=%u mask=0x%x petall=%d",
+                  static_cast<unsigned>(m_cfg.questions_per_unlock),
+                  static_cast<unsigned>(m_cfg.min_correct_to_play),
+                  static_cast<unsigned>(m_cfg.play_minutes),
+                  static_cast<unsigned>(m_cfg.bonus_minutes_per_correct),
+                  static_cast<unsigned>(m_cfg.lock_on_wake),
+                  static_cast<unsigned>(m_cfg.subject_mask),
+                  m_cfg.pet_unlock_all ? 1 : 0);
+        if (m_onSfx) m_onSfx(true);
+    }
+}
+
+void MathLockOverlay::activateParentMenuRow() {
+    switch (m_menuSel) {
+    case PR_UNLOCK:
+        m_parentUnlocked = true;
+        finish(true);
+        return;
+    case PR_PIN:
+        m_pinChange = true;
+        m_pinStage = 0;
+        m_pinFirst.clear();
+        m_input.clear();
+        m_padFocus = 11;
+        m_phase = Phase::ParentSetup;
+        showToast("请输入新的家长密码（4~6 位）", 2.0f);
+        return;
+    case PR_CLEAR_PIN:
+        m_cfg.passcode_hash = 0;
+        saveConfig();
+        bootTrace("pin cleared");
+        showToast("家长密码已清除", 1.8f);
+        return;
+    case PR_BACK:
+        m_phase = Phase::Answering;
+        m_toast.clear();
+        m_toastLeft = 0.f;
+        return;
+    default:
+        adjustParentMenu(1);
+        return;
+    }
+}
+
+void MathLockOverlay::handleParentMenuInput(nxui::Input& input, bool touchLive) {
+    using B = nxui::Button;
+    if (input.isDown(B::B) || input.isDown(B::Minus)) {
+        m_phase = Phase::Answering;
+        m_toast.clear();
+        m_toastLeft = 0.f;
+        return;
+    }
+    if (navPressed(input, B::DUp, B::LStickU, B::RStickU))
+        m_menuSel = (m_menuSel + PR_COUNT - 1) % PR_COUNT;
+    if (navPressed(input, B::DDown, B::LStickD, B::RStickD))
+        m_menuSel = (m_menuSel + 1) % PR_COUNT;
+    if (navPressed(input, B::DLeft, B::LStickL, B::RStickL))
+        adjustParentMenu(-1);
+    if (navPressed(input, B::DRight, B::LStickR, B::RStickR))
+        adjustParentMenu(1);
+    if (input.isDown(B::A) || input.isDown(B::Plus))
+        activateParentMenuRow();
+    if (touchLive && input.touchDown()) {
+        const float ty = input.touchY();
+        if (ty >= kMenuY0 && ty < kMenuY0 + PR_COUNT * kMenuRowH) {
+            const int row = static_cast<int>((ty - kMenuY0) / kMenuRowH);
+            const float tx = input.touchX();
+            if (row >= 0 && row < PR_COUNT) {
+                m_menuSel = row;
+                if (tx < m_canvasW * 0.25f) adjustParentMenu(-1);
+                else if (tx > m_canvasW * 0.75f) adjustParentMenu(1);
+                else activateParentMenuRow();
+            }
+        }
+    }
+}
+
+/* ---------------- Companion dex (图鉴) ---------------- */
+
+void MathLockOverlay::openDex() {
+    m_dexIndex = currentPetSpecies();
+    m_phase = Phase::Dex;
+    m_waitRelease = true;
+    m_toast.clear();
+    m_toastLeft = 0.f;
+    bootTrace("dex open at=%d unlocked=%u", m_dexIndex, static_cast<unsigned>(m_pet.unlocked_count));
+}
+
+void MathLockOverlay::handleDexInput(nxui::Input& input, bool touchLive) {
+    using B = nxui::Button;
+    if (input.isDown(B::B) || input.isDown(B::Minus)) {
+        m_phase = Phase::Answering;
+        return;
+    }
+    if (navPressed(input, B::DLeft, B::LStickL, B::RStickL) || input.isDown(B::L))
+        m_dexIndex = (m_dexIndex + ML_PET_SPRITE_COUNT - 1) % ML_PET_SPRITE_COUNT;
+    if (navPressed(input, B::DRight, B::LStickR, B::RStickR) || input.isDown(B::R))
+        m_dexIndex = (m_dexIndex + 1) % ML_PET_SPRITE_COUNT;
+
+    auto trySelect = [this]() {
+        if (m_dexIndex < m_pet.unlocked_count) {
+            m_pet.selected = static_cast<uint8_t>(m_dexIndex);
+            savePet();
+            showToast(std::string("已设为伙伴：") + petSpeciesCn(m_dexIndex), 1.6f);
+            bootTrace("dex select=%d", m_dexIndex);
+        } else {
+            const int need = std::max(0,
+                (m_dexIndex - 2) * static_cast<int>(ML_PET_FEEDS_PER_UNLOCK) -
+                static_cast<int>(m_pet.total_feeds));
+            char msg[96];
+            std::snprintf(msg, sizeof(msg), "还没解锁，再喂食 %d 次就能认识它", need);
+            showToast(msg, 2.0f);
+        }
+    };
+
+    if (input.isDown(B::A) || input.isDown(B::Plus)) {
+        trySelect();
+        return;
+    }
+    if (touchLive && input.touchDown()) {
+        const float tx = input.touchX();
+        const float ty = input.touchY();
+        if (ty >= m_canvasH - 100.f) {
+            if (tx < m_canvasW / 3.f)
+                m_dexIndex = (m_dexIndex + ML_PET_SPRITE_COUNT - 1) % ML_PET_SPRITE_COUNT;
+            else if (tx > m_canvasW * 2.f / 3.f)
+                m_dexIndex = (m_dexIndex + 1) % ML_PET_SPRITE_COUNT;
+            else
+                m_phase = Phase::Answering;
+        } else if (ty >= 96.f && ty <= 566.f) {
+            trySelect();
+        }
+    }
+}
+
+/* ---------------- Mistake book (错题本) ---------------- */
+
+void MathLockOverlay::openReviewList() {
+    if (m_book.count == 0) {
+        showToast("错题本是空的，真棒！", 1.8f);
+        return;
+    }
+    m_listSel = m_book.cursor < m_book.count ? m_book.cursor : 0;
+    m_phase = Phase::ReviewList;
+    m_waitRelease = true;
+    m_toast.clear();
+    m_toastLeft = 0.f;
+    bootTrace("review list open count=%u", static_cast<unsigned>(m_book.count));
+}
+
+void MathLockOverlay::loadReviewQuestion() {
+    if (m_book.count == 0) return;
+    if (m_reviewIdx < 0) m_reviewIdx = 0;
+    if (m_reviewIdx >= m_book.count) m_reviewIdx = m_book.count - 1;
+    const MlReviewItem& it = m_book.items[m_reviewIdx];
+    std::memset(&m_reviewQ, 0, sizeof(m_reviewQ));
+    std::snprintf(m_reviewQ.prompt, sizeof(m_reviewQ.prompt), "%s", it.prompt);
+    m_reviewQ.answer = it.answer;
+    m_reviewQ.answer_type = it.answer_type;
+    m_reviewQ.subject = it.subject;
+    m_reviewQ.kind = 9;
+    for (int k = 0; k < 4; k++)
+        std::snprintf(m_reviewQ.options[k], sizeof(m_reviewQ.options[k]), "%s", it.options[k]);
+    m_input.clear();
+    m_padFocus = 11;
+    m_choiceFocus = 0;
+    m_phaseTimer = 0.f;
+}
+
+void MathLockOverlay::startReviewQuiz() {
+    if (m_book.count == 0) {
+        m_phase = Phase::Answering;
+        return;
+    }
+    if (m_listSel >= m_book.count) m_listSel = m_book.count - 1;
+    m_reviewIdx = m_listSel;
+    loadReviewQuestion();
+    m_phase = Phase::ReviewQuiz;
+    m_waitRelease = true;
+    m_toast.clear();
+    m_toastLeft = 0.f;
+    bootTrace("review quiz start idx=%d count=%u", m_reviewIdx,
+              static_cast<unsigned>(m_book.count));
+}
+
+void MathLockOverlay::submitReviewAnswer(int32_t value) {
+    if (m_phase != Phase::ReviewQuiz) return;
+    const bool ok = ml_answer_check(&m_reviewQ, value) != 0;
+    m_reviewFbOk = ok;
+    m_reviewFbLeft = ok ? 1.0f : 1.9f;
+    m_phaseTimer = 0.f;
+    if (ok) {
+        if (ml_review_master(&m_book, &m_reviewQ) > 0) ml_review_save(&m_book, kReviewPath);
+        m_reviewFbText = "答对了！这道错题已经掌握";
+        if (m_onSfx) m_onSfx(true);
+        if (m_featPet) {
+            ml_pet_add_exp(&m_pet, 1);
+            savePet();
+        }
+    } else {
+        ml_review_add(&m_book, &m_reviewQ);
+        ml_review_save(&m_book, kReviewPath);
+        m_reviewFbText = std::string("正确答案是 ") + answerText(m_reviewQ);
+        m_shake = 1.f;
+        if (m_onSfx) m_onSfx(false);
+    }
+    m_input.clear();
+    m_phase = Phase::ReviewFeedback;
+    bootTrace("review submit value=%d ok=%d left=%u", static_cast<int>(value), ok ? 1 : 0,
+              static_cast<unsigned>(m_book.count));
+}
+
+void MathLockOverlay::advanceReviewFeedback() {
+    m_reviewFbLeft = 0.f;
+    if (m_book.count == 0) {
+        m_phase = Phase::Answering;
+        showToast("错题全部掌握啦，真棒！", 2.2f);
+        bootTrace("review quiz complete");
+        return;
+    }
+    if (m_reviewFbOk) m_reviewIdx = m_reviewIdx % m_book.count;
+    else m_reviewIdx = (m_reviewIdx + 1) % m_book.count;
+    loadReviewQuestion();
+    m_phase = Phase::ReviewQuiz;
+    m_waitRelease = true;
+}
+
+void MathLockOverlay::handleReviewListInput(nxui::Input& input, bool touchLive) {
+    using B = nxui::Button;
+    if (input.isDown(B::B) || input.isDown(B::Minus)) {
+        m_phase = Phase::Answering;
+        return;
+    }
+    if (m_book.count == 0) {
+        m_phase = Phase::Answering;
+        return;
+    }
+    if (navPressed(input, B::DUp, B::LStickU, B::RStickU))
+        m_listSel = (m_listSel + m_book.count - 1) % m_book.count;
+    if (navPressed(input, B::DDown, B::LStickD, B::RStickD))
+        m_listSel = (m_listSel + 1) % m_book.count;
+    if (input.isDown(B::A) || input.isDown(B::Plus)) {
+        startReviewQuiz();
+        return;
+    }
+    if (touchLive && input.touchDown()) {
+        const float tx = input.touchX();
+        const float ty = input.touchY();
+        if (ty >= m_canvasH - 100.f) {
+            if (tx < m_canvasW * 0.5f) startReviewQuiz();
+            else m_phase = Phase::Answering;
+        } else if (ty >= 118.f && ty < 118.f + 6 * 84.f) {
+            const int row = static_cast<int>((ty - 118.f) / 84.f);
+            const int base = (m_listSel / 6) * 6;
+            const int idx = base + row;
+            if (row >= 0 && row < 6 && idx < static_cast<int>(m_book.count)) m_listSel = idx;
+        }
+    }
+}
+
+void MathLockOverlay::handleReviewQuizInput(nxui::Input& input, bool touchLive) {
+    using B = nxui::Button;
+    if (input.isDown(B::B)) {
+        // Leave retry mode (progress on mastered items is already saved).
+        m_phase = Phase::Answering;
+        m_input.clear();
+        return;
+    }
+    if (m_reviewQ.answer_type == ML_ANSWER_CHOICE) {
+        if (touchLive && input.touchDown()) {
+            const int hit = hitChoice(input.touchX(), input.touchY());
+            if (hit >= 0) {
+                m_choiceFocus = hit;
+                submitReviewAnswer(hit + 1);
+            }
+            return;
+        }
+        if (navPressed(input, B::DLeft, B::LStickL, B::RStickL) ||
+            navPressed(input, B::DRight, B::LStickR, B::RStickR))
+            m_choiceFocus ^= 1;
+        if (navPressed(input, B::DUp, B::LStickU, B::RStickU) ||
+            navPressed(input, B::DDown, B::LStickD, B::RStickD))
+            m_choiceFocus ^= 2;
+        if (input.isDown(B::A)) submitReviewAnswer(m_choiceFocus + 1);
+        return;
+    }
+    if (touchLive && input.touchDown()) {
+        const int hit = hitPadKey(input.touchX(), input.touchY());
+        if (hit >= 0) {
+            m_padFocus = hit;
+            handlePadKey(hit < 9 ? hit + 1 : (hit == 9 ? -1 : (hit == 10 ? 0 : -2)));
+            return;
+        }
+    }
+    if (navPressed(input, B::DLeft, B::LStickL, B::RStickL))
+        m_padFocus = (m_padFocus % 3 == 0) ? m_padFocus + 2 : m_padFocus - 1;
+    if (navPressed(input, B::DRight, B::LStickR, B::RStickR))
+        m_padFocus = (m_padFocus % 3 == 2) ? m_padFocus - 2 : m_padFocus + 1;
+    if (navPressed(input, B::DUp, B::LStickU, B::RStickU))
+        m_padFocus = (m_padFocus < 3) ? m_padFocus + 9 : m_padFocus - 3;
+    if (navPressed(input, B::DDown, B::LStickD, B::RStickD))
+        m_padFocus = (m_padFocus >= 9) ? m_padFocus - 9 : m_padFocus + 3;
+    m_padFocus = std::clamp(m_padFocus, 0, 11);
+    if (input.isDown(B::A)) {
+        const int hit = m_padFocus;
+        handlePadKey(hit < 9 ? hit + 1 : (hit == 9 ? -1 : (hit == 10 ? 0 : -2)));
+    }
+    if (input.isDown(B::Y)) handlePadKey(-1);
 }
 
 void MathLockOverlay::submitAnswer(int32_t value) {
@@ -597,15 +1128,23 @@ void MathLockOverlay::submitAnswer(int32_t value) {
         m_correct++;
         m_roundStars += static_cast<int>(gained);
         m_feedbackCorrect = true;
-        if (gained > 0) {
-            ml_pet_add_stars(&m_pet, gained);
+        if (m_featPet) {
+            ml_pet_add_exp(&m_pet, 1);
+            if (gained > 0) ml_pet_add_stars(&m_pet, gained);
             savePet();
+        }
+        if (gained > 0) {
             m_feedbackText = "答对了！+1 颗星";
             // Same rule as the old sysmodule: a "correct" ledger event is
             // emitted only when stars were actually awarded (daily cap).
             appendLedger("correct", 1, m_q, m_q.prompt);
         } else {
             m_feedbackText = "答对了！";
+        }
+        if (m_qIsReview) {
+            if (ml_review_master(&m_book, &m_q) > 0) ml_review_save(&m_book, kReviewPath);
+            m_feedbackText += " 错题已掌握";
+            bootTrace("review mastered left=%u", static_cast<unsigned>(m_book.count));
         }
         if (m_onSfx) m_onSfx(true);
     } else {
@@ -673,13 +1212,28 @@ MathLockOverlay::PadGeom MathLockOverlay::padGeom(bool fullCanvas) const {
 }
 
 void MathLockOverlay::handlePadKey(int key) {
-    if (m_phase == Phase::ParentPin) {
+    if (m_phase == Phase::ParentPin || m_phase == Phase::ParentSetup) {
         if (key >= 0) {
             if (m_input.size() < 8) m_input.push_back(static_cast<char>('0' + key));
         } else if (key == -1) {
             if (!m_input.empty()) m_input.pop_back();
         } else if (key == -2) {
-            submitParentPin();
+            if (m_phase == Phase::ParentSetup) submitPinEntry();
+            else submitParentPin();
+        }
+        return;
+    }
+    if (m_phase == Phase::ReviewQuiz) {
+        if (key >= 0) {
+            if (m_input.size() < 6) m_input.push_back(static_cast<char>('0' + key));
+        } else if (key == -1) {
+            if (!m_input.empty()) m_input.pop_back();
+        } else if (key == -2) {
+            if (m_input.empty()) {
+                showToast("请先输入答案", 1.2f);
+                return;
+            }
+            submitReviewAnswer(std::atoi(m_input.c_str()));
         }
         return;
     }
@@ -698,7 +1252,7 @@ void MathLockOverlay::handlePadKey(int key) {
 }
 
 int MathLockOverlay::hitPadKey(float x, float y) const {
-    const PadGeom g = padGeom(m_phase == Phase::ParentPin);
+    const PadGeom g = padGeom(isParentPad());
     for (int i = 0; i < 12; i++) {
         const float rx = g.keyX + (i % 3) * (g.keyW + g.gap);
         const float ry = g.keyY + (i / 3) * (g.keyH + g.gap);
@@ -813,6 +1367,16 @@ void MathLockOverlay::handleInput(nxui::Input& input) {
         if (input.isDown(B::L)) switchPet(-1);
         if (input.isDown(B::R)) switchPet(1);
     }
+    if (m_phase == Phase::Answering) {
+        if (input.isDown(B::ZL)) {
+            openDex();
+            return;
+        }
+        if (input.isDown(B::Minus)) {
+            openReviewList();
+            return;
+        }
+    }
 
     switch (m_phase) {
     case Phase::Feedback:
@@ -837,6 +1401,34 @@ void MathLockOverlay::handleInput(nxui::Input& input) {
             return;
         }
         handlePadInput(input, touchLive);
+        return;
+    case Phase::ParentSetup:
+        if (input.isDown(B::B) || input.isDown(B::Minus)) {
+            m_input.clear();
+            m_pinFirst.clear();
+            m_pinStage = 0;
+            m_phase = m_pinChange ? Phase::ParentMenu : Phase::Answering;
+            return;
+        }
+        handlePadInput(input, touchLive);
+        return;
+    case Phase::ParentMenu:
+        handleParentMenuInput(input, touchLive);
+        return;
+    case Phase::Dex:
+        handleDexInput(input, touchLive);
+        return;
+    case Phase::ReviewList:
+        handleReviewListInput(input, touchLive);
+        return;
+    case Phase::ReviewQuiz:
+        handleReviewQuizInput(input, touchLive);
+        return;
+    case Phase::ReviewFeedback:
+        if (m_phaseTimer > 0.25f &&
+            ((touchLive && input.touchDown()) || input.isDown(B::A) || input.isDown(B::Plus))) {
+            advanceReviewFeedback();
+        }
         return;
     case Phase::Answering:
         break;
@@ -892,6 +1484,14 @@ void MathLockOverlay::update(float dt) {
             return;
         }
     }
+    if (m_phase == Phase::ReviewFeedback && m_reviewFbLeft > 0.f) {
+        m_reviewFbLeft -= dt;
+        if (m_reviewFbLeft <= 0.f) {
+            m_reviewFbLeft = 0.f;
+            advanceReviewFeedback();
+            return;
+        }
+    }
     if (m_phase == Phase::Unlocked && m_phaseTimer >= 1.6f) {
         finish(true);
         return;
@@ -923,8 +1523,8 @@ void MathLockOverlay::update(float dt) {
 
 /* ---------------- Pet rendering helpers ---------------- */
 
-void MathLockOverlay::ensurePetTexture(nxui::Renderer& ren) {
-    const int species = currentPetSpecies();
+void MathLockOverlay::ensurePetTexture(nxui::Renderer& ren, int species) {
+    species = std::clamp(species, 0, ML_PET_SPRITE_COUNT - 1);
     if (m_petTexSpecies == species && (m_petTex.valid() || m_petTexFailed)) return;
 
     // 96x(96*8) RGBA8 atlas: one row-band per animation frame.
@@ -959,9 +1559,9 @@ void MathLockOverlay::ensurePetTexture(nxui::Renderer& ren) {
 }
 
 void MathLockOverlay::drawPetSprite(nxui::Renderer& ren, float cx, float cy, float size,
-                                    float alpha) {
-    const int species = currentPetSpecies();
-    ensurePetTexture(ren);
+                                    float alpha, int species) {
+    if (species < 0 || species >= ML_PET_SPRITE_COUNT) species = currentPetSpecies();
+    ensurePetTexture(ren, species);
     if (m_petTex.valid() && m_petTexSpecies == species) {
         const float mood = petMood01();
         const int frame = static_cast<int>(m_petAnim * (4.5f + 5.0f * mood)) % ML_PET_ANIM_FRAMES;
@@ -999,7 +1599,16 @@ void MathLockOverlay::drawHeader(nxui::Renderer& ren, const char* title,
     }
 }
 
-void MathLockOverlay::drawQuestion(nxui::Renderer& ren) {
+void MathLockOverlay::drawProgressBar(nxui::Renderer& ren, float x, float y, float w, float h,
+                                      float pct, const nxui::Color& fill) {
+    pct = std::clamp(pct, 0.f, 1.f);
+    ren.drawRoundedRect({x, y, w, h}, nxui::Color(1.f, 1.f, 1.f, 0.10f), h * 0.5f);
+    if (pct > 0.01f)
+        ren.drawRoundedRect({x, y, std::max(h, w * pct), h}, fill, h * 0.5f);
+}
+
+void MathLockOverlay::drawQuestionFor(nxui::Renderer& ren, const MlQuestion& q,
+                                      bool showParentBtn) {
     const float shakeX = m_shake > 0.f ? std::sin(m_shake * 40.f) * 5.f * m_shake : 0.f;
     const nxui::Rect card{56.f + shakeX, kQuestionY, m_canvasW - 112.f, kQuestionH};
     ren.drawRoundedRect(card, kCard, 22.f);
@@ -1015,7 +1624,7 @@ void MathLockOverlay::drawQuestion(nxui::Renderer& ren) {
 
     const float scales[] = {1.0f, 0.92f, 0.84f, 0.76f, 0.68f, 0.6f};
     for (float s : scales) {
-        auto lines = wrapLines(font, m_q.prompt, areaW, s);
+        auto lines = wrapLines(font, q.prompt, areaW, s);
         const float lh = baseH * s * 1.2f;
         if (lines.size() * lh <= areaH || s <= 0.6f) {
             float y = areaY + (areaH - lines.size() * lh) * 0.5f;
@@ -1029,7 +1638,7 @@ void MathLockOverlay::drawQuestion(nxui::Renderer& ren) {
     }
 
     // Parent PIN entry button (top-right pill).
-    if (m_phase == Phase::Answering || m_phase == Phase::Feedback) {
+    if (showParentBtn && (m_phase == Phase::Answering || m_phase == Phase::Feedback)) {
         const nxui::Rect pr{m_canvasW - 176.f, 18.f, 120.f, 42.f};
         ren.drawRoundedRect(pr, nxui::Color(0.12f, 0.15f, 0.21f, 0.95f), 21.f);
         ren.drawRoundedRectOutline(pr, kCardEdge, 21.f, 1.f);
@@ -1038,7 +1647,12 @@ void MathLockOverlay::drawQuestion(nxui::Renderer& ren) {
     }
 }
 
-void MathLockOverlay::drawChoices(nxui::Renderer& ren) {
+void MathLockOverlay::drawQuestion(nxui::Renderer& ren) {
+    drawQuestionFor(ren, m_q, true);
+}
+
+void MathLockOverlay::drawChoicesFor(nxui::Renderer& ren, const MlQuestion& q, int focus,
+                                     bool active) {
     auto* font = m_font;
     if (!font) return;
     const float x0 = kAreaX, y0 = 250.f;
@@ -1048,7 +1662,7 @@ void MathLockOverlay::drawChoices(nxui::Renderer& ren) {
 
     for (int i = 0; i < 4; i++) {
         const nxui::Rect r{x0 + (i % 2) * (w + 16.f), y0 + (i / 2) * (h + gapY), w, h};
-        const bool focus = (i == m_choiceFocus) && (m_phase == Phase::Answering);
+        const bool focus = (i == focus) && active;
         ren.drawRoundedRect(r, focus ? kKeyFocus : kKey, 18.f);
         ren.drawRoundedRectOutline(r, focus ? nxui::Color(0.8f, 0.9f, 1.f, 0.9f) : kCardEdge,
                                    18.f, focus ? 2.f : 1.f);
@@ -1065,7 +1679,7 @@ void MathLockOverlay::drawChoices(nxui::Renderer& ren) {
         const float tw = r.width - 96.f;
         const float scales[] = {1.0f, 0.9f, 0.82f, 0.74f, 0.66f};
         for (float s : scales) {
-            auto lines = wrapLines(font, m_q.options[i], tw, s);
+            auto lines = wrapLines(font, q.options[i], tw, s);
             const float lh = baseH * s * 1.12f;
             if ((lines.size() <= 3 && lines.size() * lh <= r.height - 18.f) || s <= 0.66f) {
                 float y = r.y + (r.height - lines.size() * lh) * 0.5f;
@@ -1077,6 +1691,10 @@ void MathLockOverlay::drawChoices(nxui::Renderer& ren) {
             }
         }
     }
+}
+
+void MathLockOverlay::drawChoices(nxui::Renderer& ren) {
+    drawChoicesFor(ren, m_q, m_choiceFocus, m_phase == Phase::Answering);
 }
 
 void MathLockOverlay::drawNumberPad(nxui::Renderer& ren, const std::string& value,
@@ -1143,19 +1761,27 @@ void MathLockOverlay::drawPetPanel(nxui::Renderer& ren) {
     drawPetSprite(ren, cx, kPanelY + 122.f, size);
 
     // Name.
-    drawTextCentered(ren, font, petSpeciesCn(currentPetSpecies()), cx, kPanelY + 250.f, kText, 0.95f);
+    drawTextCentered(ren, font, petSpeciesCn(currentPetSpecies()), cx, kPanelY + 244.f, kText, 0.95f);
+
+    // Level + growth bar.
+    std::snprintf(buf, sizeof(buf), "Lv.%u  成长 %u%%",
+                  static_cast<unsigned>(ml_pet_level(&m_pet)),
+                  static_cast<unsigned>(ml_pet_level_progress(&m_pet)));
+    drawTextCentered(ren, small, buf, cx, kPanelY + 268.f, kStar, 0.74f);
+    drawProgressBar(ren, kPanelX + 24.f, kPanelY + 280.f, kPanelW - 48.f, 6.f,
+                    ml_pet_level_progress(&m_pet) / 100.f, kStar);
 
     // Mood line.
     const float mood = petMood01();
     const char* moodText = mood >= 0.8f ? "心情超好" : (mood >= 0.5f ? "心情不错" : "有点饿了，喂喂它吧");
-    drawTextCentered(ren, small, moodText, cx, kPanelY + 280.f,
-                     mood >= 0.5f ? kMuted : kWarn, 0.8f);
+    drawTextCentered(ren, small, moodText, cx, kPanelY + 302.f,
+                     mood >= 0.5f ? kMuted : kWarn, 0.78f);
 
     // Collection counter + controls hint.
     std::snprintf(buf, sizeof(buf), "图鉴 %u / %u",
                   static_cast<unsigned>(m_pet.unlocked_count), static_cast<unsigned>(ML_PET_SPRITE_COUNT));
-    drawTextCentered(ren, small, buf, cx, kPanelY + 306.f, kMuted, 0.78f);
-    drawTextCentered(ren, small, "X 喂食 · L/R 换伙伴", cx, kPanelY + 332.f, kMuted, 0.7f);
+    drawTextCentered(ren, small, buf, cx, kPanelY + 325.f, kMuted, 0.76f);
+    drawTextCentered(ren, small, "X 喂食 · L/R 换伙伴", cx, kPanelY + 345.f, kMuted, 0.68f);
 }
 
 void MathLockOverlay::drawFeedback(nxui::Renderer& ren) {
@@ -1178,7 +1804,8 @@ void MathLockOverlay::drawToast(nxui::Renderer& ren, const std::string& msg) {
     const auto m = font->measure(msg);
     const float pillW = m.x + 44.f;
     const float pillH = 44.f;
-    const nxui::Rect pill{(m_canvasW - pillW) * 0.5f, kFeedbackY + 6.f, pillW, pillH};
+    const float toastY = (m_phase == Phase::ParentMenu) ? (m_canvasH - 52.f) : (kFeedbackY + 6.f);
+    const nxui::Rect pill{(m_canvasW - pillW) * 0.5f, toastY, pillW, pillH};
     ren.drawRoundedRect(pill, nxui::Color(0.14f, 0.17f, 0.24f, 0.96f), 22.f);
     drawTextCentered(ren, font, msg, m_canvasW * 0.5f, pill.y + pillH * 0.5f, kText, 1.f);
 }
@@ -1250,6 +1877,206 @@ void MathLockOverlay::drawParent(nxui::Renderer& ren) {
     }
 }
 
+void MathLockOverlay::drawParentSetup(nxui::Renderer& ren) {
+    drawBackdrop(ren);
+    const bool change = m_pinChange;
+    drawHeader(ren, change ? "修改家长密码" : "设置家长密码",
+               m_pinStage == 0 ? "输入新密码" : "再输入一次");
+    auto* font = m_font;
+    auto* small = m_smallFont ? m_smallFont : m_font;
+    const float cx = m_canvasW * 0.5f;
+    if (font) {
+        drawTextCentered(ren, font,
+                         m_pinStage == 0 ? "请输入 4~6 位家长密码" : "请再输入一次确认",
+                         cx, 190.f, kText, 1.1f);
+    }
+    drawNumberPad(ren, m_input, true, true);
+    if (m_toastLeft > 0.f && !m_toast.empty()) drawToast(ren, m_toast);
+    if (small) {
+        const char* hint = "输入后按 确定 · B 键取消";
+        const auto m = small->measure(hint);
+        small->draw(ren, hint, {(m_canvasW - m.x) * 0.5f, m_canvasH - 34.f}, kMuted);
+    }
+}
+
+void MathLockOverlay::drawParentMenu(nxui::Renderer& ren) {
+    drawBackdrop(ren);
+    drawHeader(ren, "家长设置", "方向键调整 · A 确认 · B 返回");
+    auto* small = m_smallFont ? m_smallFont : m_font;
+    if (!small) return;
+    for (int i = 0; i < PR_COUNT; i++) {
+        const nxui::Rect r{kMenuX, kMenuY0 + i * kMenuRowH + 2.f, kMenuW, kMenuRowH - 4.f};
+        const bool sel = i == m_menuSel;
+        ren.drawRoundedRect(r, sel ? nxui::Color(0.17f, 0.24f, 0.36f, 0.96f)
+                                   : nxui::Color(0.09f, 0.115f, 0.165f, 0.92f), 10.f);
+        ren.drawRoundedRectOutline(r, sel ? nxui::Color(0.55f, 0.72f, 0.95f, 0.85f) : kCardEdge,
+                                   10.f, sel ? 1.8f : 1.f);
+        if (sel) ren.drawCircle({kMenuX + 18.f, r.y + r.height * 0.5f}, 5.f, kStar);
+        small->draw(ren, parentRowLabel(i), {kMenuX + 34.f, r.y + 6.f},
+                    sel ? kText : kMuted, 0.92f);
+        const std::string val = parentRowValue(i);
+        if (!val.empty()) {
+            const auto vm = small->measure(val);
+            small->draw(ren, val, {kMenuX + kMenuW - 22.f - vm.x, r.y + 6.f},
+                        sel ? kStar : kMuted, 0.92f);
+        }
+    }
+    if (m_toastLeft > 0.f && !m_toast.empty()) drawToast(ren, m_toast);
+}
+
+void MathLockOverlay::drawDex(nxui::Renderer& ren) {
+    drawBackdrop(ren);
+    char right[96];
+    std::snprintf(right, sizeof(right), "已收集 %u / %u",
+                  static_cast<unsigned>(m_pet.unlocked_count),
+                  static_cast<unsigned>(ML_PET_SPRITE_COUNT));
+    drawHeader(ren, "伙伴图鉴", right);
+    auto* small = m_smallFont ? m_smallFont : m_font;
+    if (!small) return;
+    const bool unlocked = m_dexIndex < m_pet.unlocked_count;
+    const nxui::Rect card{(m_canvasW - 760.f) * 0.5f, 96.f, 760.f, 470.f};
+    ren.drawRoundedRect(card, kCard, 26.f);
+    ren.drawRoundedRectOutline(card, kCardEdge, 26.f, 1.5f);
+    const float cx = m_canvasW * 0.5f;
+    const float cy = card.y + 190.f;
+    if (unlocked) {
+        drawPetSprite(ren, cx, cy, 300.f, 1.f, m_dexIndex);
+    } else {
+        ren.drawCircle({cx, cy}, 96.f, nxui::Color(0.10f, 0.115f, 0.15f, 1.f));
+        drawTextCentered(ren, m_font ? m_font : small, "?", cx, cy,
+                         nxui::Color(0.32f, 0.36f, 0.44f, 1.f), 2.4f);
+    }
+    if (unlocked)
+        drawTextCentered(ren, m_font ? m_font : small, petSpeciesCn(m_dexIndex), cx,
+                         card.y + 366.f, kText, 1.1f);
+    else
+        drawTextCentered(ren, m_font ? m_font : small, "???", cx, card.y + 366.f, kMuted, 1.1f);
+
+    const MlPetSpecies* sp = ml_pet_species(static_cast<uint8_t>(m_dexIndex));
+    const unsigned dexId = sp ? static_cast<unsigned>(sp->dex_id) : 0u;
+    char info[160];
+    if (unlocked) {
+        const bool cur = m_dexIndex == currentPetSpecies();
+        std::snprintf(info, sizeof(info), "No.%03u · %s · Lv.%u", dexId,
+                      cur ? "当前伙伴" : "已收集", static_cast<unsigned>(ml_pet_level(&m_pet)));
+        drawTextCentered(ren, small, info, cx, card.y + 414.f, cur ? kGood : kMuted, 0.95f);
+    } else {
+        const int need = std::max(0,
+            (m_dexIndex - 2) * static_cast<int>(ML_PET_FEEDS_PER_UNLOCK) -
+            static_cast<int>(m_pet.total_feeds));
+        std::snprintf(info, sizeof(info), "No.%03u · 未解锁 · 再喂食 %d 次", dexId, need);
+        drawTextCentered(ren, small, info, cx, card.y + 414.f, kWarn, 0.95f);
+    }
+
+    // Dots strip: one dot per species, star for the one being viewed.
+    const float dotGap = 26.f;
+    const float x0 = cx - (ML_PET_SPRITE_COUNT - 1) * dotGap * 0.5f;
+    for (int i = 0; i < ML_PET_SPRITE_COUNT; i++) {
+        const float dx = x0 + i * dotGap;
+        const bool own = i < m_pet.unlocked_count;
+        if (i == m_dexIndex) ren.drawCircle({dx, 588.f}, 9.f, kStar);
+        else ren.drawCircle({dx, 588.f}, 6.f,
+                            own ? kGood : nxui::Color(0.25f, 0.29f, 0.36f, 1.f));
+    }
+
+    const float by = m_canvasH - 82.f;
+    auto pill = [&](float pcx, float w, const char* label) {
+        const nxui::Rect r{pcx - w * 0.5f, by, w, 48.f};
+        ren.drawRoundedRect(r, nxui::Color(0.12f, 0.15f, 0.21f, 0.95f), 24.f);
+        ren.drawRoundedRectOutline(r, kCardEdge, 24.f, 1.f);
+        drawTextCentered(ren, small, label, pcx, by + 24.f, kText, 0.95f);
+    };
+    pill(m_canvasW / 3.f, 200.f, "上一只");
+    pill(m_canvasW * 0.5f, 180.f, "返回");
+    pill(m_canvasW * 2.f / 3.f, 200.f, "下一只");
+    if (m_toastLeft > 0.f && !m_toast.empty()) drawToast(ren, m_toast);
+}
+
+void MathLockOverlay::drawReviewList(nxui::Renderer& ren) {
+    drawBackdrop(ren);
+    char right[96];
+    std::snprintf(right, sizeof(right), "共 %u 题 · 答对就移除",
+                  static_cast<unsigned>(m_book.count));
+    drawHeader(ren, "错题本", right);
+    auto* font = m_font;
+    auto* small = m_smallFont ? m_smallFont : m_font;
+    if (!font || !small) return;
+    const float baseH = std::max(12.f, font->measure("国字Ag").y);
+    const int base = (m_listSel / 6) * 6;
+    for (int r = 0; r < 6; r++) {
+        const int idx = base + r;
+        if (idx >= static_cast<int>(m_book.count)) break;
+        const MlReviewItem& it = m_book.items[idx];
+        const nxui::Rect row{60.f, 118.f + r * 84.f, m_canvasW - 120.f, 74.f};
+        const bool sel = idx == m_listSel;
+        ren.drawRoundedRect(row, sel ? kKeyFocus : kCard, 16.f);
+        ren.drawRoundedRectOutline(row, sel ? nxui::Color(0.8f, 0.9f, 1.f, 0.9f) : kCardEdge,
+                                   16.f, sel ? 2.f : 1.f);
+        const float sc = 0.95f;
+        auto lines = wrapLines(font, it.prompt, row.width - 210.f, sc);
+        const float lh = baseH * sc * 1.1f;
+        const size_t show = std::min<size_t>(lines.size(), 2);
+        float y = row.y + (row.height - show * lh) * 0.5f;
+        for (size_t li = 0; li < show; li++) {
+            font->draw(ren, lines[li], {row.x + 24.f, y}, kText, sc);
+            y += lh;
+        }
+        char meta[64];
+        const char* subj = it.subject ? ml_subject_name(it.subject) : "综合";
+        std::snprintf(meta, sizeof(meta), "%s · 错 %u 次", subj,
+                      static_cast<unsigned>(it.wrong_count));
+        const auto mm = small->measure(meta);
+        small->draw(ren, meta,
+                    {row.x + row.width - 20.f - mm.x, row.y + (row.height - mm.y) * 0.5f},
+                    kWarn, 0.85f);
+    }
+    const float by = m_canvasH - 82.f;
+    auto pill = [&](float pcx, float w, const char* label) {
+        const nxui::Rect r{pcx - w * 0.5f, by, w, 48.f};
+        ren.drawRoundedRect(r, nxui::Color(0.12f, 0.15f, 0.21f, 0.95f), 24.f);
+        ren.drawRoundedRectOutline(r, kCardEdge, 24.f, 1.f);
+        drawTextCentered(ren, small, label, pcx, by + 24.f, kText, 0.95f);
+    };
+    pill(m_canvasW * 0.25f, 240.f, "A 开始重考");
+    pill(m_canvasW * 0.75f, 200.f, "B 返回");
+    if (m_toastLeft > 0.f && !m_toast.empty()) drawToast(ren, m_toast);
+}
+
+void MathLockOverlay::drawReviewQuiz(nxui::Renderer& ren) {
+    drawBackdrop(ren);
+    char right[128];
+    std::snprintf(right, sizeof(right), "还剩 %u 道错题",
+                  static_cast<unsigned>(m_book.count));
+    drawHeader(ren, "错题重考", right);
+    drawQuestionFor(ren, m_reviewQ, false);
+    if (m_reviewQ.answer_type == ML_ANSWER_CHOICE)
+        drawChoicesFor(ren, m_reviewQ, m_choiceFocus, m_phase == Phase::ReviewQuiz);
+    else
+        drawNumberPad(ren, m_input, false, false);
+
+    if (m_phase == Phase::ReviewFeedback) {
+        auto* font = m_font ? m_font : m_smallFont;
+        if (font && !m_reviewFbText.empty()) {
+            const float scale = 1.05f;
+            const auto m = font->measure(m_reviewFbText);
+            const float pillW = m.x * scale + 72.f;
+            const float pillH = 58.f;
+            const nxui::Rect pill{(m_canvasW - pillW) * 0.5f, kFeedbackY, pillW, pillH};
+            ren.drawRoundedRect(pill, m_reviewFbOk ? kGoodBg : kWarnBg, 29.f);
+            ren.drawRoundedRectOutline(pill, m_reviewFbOk ? kGood : kWarn, 29.f, 1.8f);
+            drawTextCentered(ren, font, m_reviewFbText, m_canvasW * 0.5f, pill.y + pillH * 0.5f,
+                             m_reviewFbOk ? kGood : kWarn, scale);
+        }
+    } else if (m_toastLeft > 0.f && !m_toast.empty()) {
+        drawToast(ren, m_toast);
+    }
+    if (m_smallFont && m_phase != Phase::ReviewFeedback) {
+        const char* hint = "方向键选择 · A 确认 · B 退出重考";
+        const auto m = m_smallFont->measure(hint);
+        m_smallFont->draw(ren, hint, {(m_canvasW - m.x) * 0.5f, m_canvasH - 32.f}, kMuted);
+    }
+}
+
 void MathLockOverlay::render(nxui::Renderer& ren) {
     if (!m_active) return;
     if (!m_traceFirstRender) {
@@ -1266,14 +2093,31 @@ void MathLockOverlay::render(nxui::Renderer& ren) {
     case Phase::ParentPin:
         drawParent(ren);
         return;
+    case Phase::ParentSetup:
+        drawParentSetup(ren);
+        return;
+    case Phase::ParentMenu:
+        drawParentMenu(ren);
+        return;
+    case Phase::Dex:
+        drawDex(ren);
+        return;
+    case Phase::ReviewList:
+        drawReviewList(ren);
+        return;
+    case Phase::ReviewQuiz:
+    case Phase::ReviewFeedback:
+        drawReviewQuiz(ren);
+        return;
     default:
         break;
     }
 
     drawBackdrop(ren);
-    char right[160];
+    char right[180];
     const int shown = std::min(m_answered + 1, static_cast<int>(m_cfg.questions_per_unlock));
-    std::snprintf(right, sizeof(right), "%s · 第 %d / %u 题 · 答对 %d",
+    std::snprintf(right, sizeof(right), "%s%s · 第 %d / %u 题 · 答对 %d",
+                  m_qIsReview ? "错题复习 · " : "",
                   ml_subject_name(m_q.subject), shown,
                   static_cast<unsigned>(m_cfg.questions_per_unlock), m_correct);
     drawHeader(ren, "学习解锁", right);
@@ -1289,9 +2133,12 @@ void MathLockOverlay::render(nxui::Renderer& ren) {
     }
 
     if (m_smallFont && m_phase != Phase::Feedback && !(m_toastLeft > 0.f && !m_toast.empty())) {
-        const char* hint = "方向键移动 · A 确认 · 也可以直接触摸屏幕";
+        const char* hint = m_featPet
+            ? "方向键移动 · A 确认 · X 喂食 · L/R 伙伴 · ZL 图鉴 · - 错题本"
+            : "方向键移动 · A 确认 · 也可以直接触摸屏幕";
+        const float hs = m_featPet ? 0.85f : 1.f;
         const auto m = m_smallFont->measure(hint);
-        m_smallFont->draw(ren, hint, {(m_canvasW - m.x) * 0.5f, m_canvasH - 32.f}, kMuted);
+        m_smallFont->draw(ren, hint, {(m_canvasW - m.x * hs) * 0.5f, m_canvasH - 32.f}, kMuted, hs);
     }
 }
 

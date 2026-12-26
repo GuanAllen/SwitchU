@@ -29,6 +29,22 @@ void ml_pet_add_stars(MlPet *p, uint32_t delta) {
     else p->stars_bank += delta;
 }
 
+void ml_pet_add_exp(MlPet *p, uint32_t delta) {
+    if (p->exp > 0xFFFFFFFFu - delta) p->exp = 0xFFFFFFFFu;
+    else p->exp += delta;
+}
+
+uint16_t ml_pet_level(const MlPet *p) {
+    uint32_t lv = 1u + p->exp / ML_PET_EXP_PER_LEVEL;
+    return (uint16_t)(lv > 99u ? 99u : lv);
+}
+
+uint8_t ml_pet_level_progress(const MlPet *p) {
+    uint32_t lv = 1u + p->exp / ML_PET_EXP_PER_LEVEL;
+    if (lv >= 99u) return 100u;
+    return (uint8_t)((p->exp % ML_PET_EXP_PER_LEVEL) * 100u / ML_PET_EXP_PER_LEVEL);
+}
+
 static uint8_t unlocked_from_feeds(uint16_t feeds) {
     uint32_t n = ML_PET_INITIAL_UNLOCKED + (uint32_t)feeds / ML_PET_FEEDS_PER_UNLOCK;
     return (uint8_t)(n > ML_PET_SPRITE_COUNT ? ML_PET_SPRITE_COUNT : n);
@@ -43,6 +59,7 @@ int ml_pet_feed(MlPet *p, uint32_t now_sec) {
     p->hunger = (uint8_t)(p->hunger > 75 ? 100 : p->hunger + 25);
     p->happiness = (uint8_t)(p->happiness > 80 ? 100 : p->happiness + 20);
     p->last_feed_ts = now_sec;
+    if (p->exp <= 0xFFFFFFFFu - 2u) p->exp += 2u;
     if (p->selected >= p->unlocked_count) p->selected = (uint8_t)(p->unlocked_count - 1);
     if (p->unlocked_count > before)
         return (int)(p->unlocked_count - 1); /* index of the newly collected species */
@@ -114,6 +131,7 @@ int ml_pet_load(MlPet *p, const char *ini_path) {
         } else if (strcmp(k, "hunger") == 0) p->hunger = (uint8_t)(n < 20 ? 20 : (n > 100 ? 100 : n));
         else if (strcmp(k, "happiness") == 0) p->happiness = (uint8_t)(n < 20 ? 20 : (n > 100 ? 100 : n));
         else if (strcmp(k, "last_feed_ts") == 0) p->last_feed_ts = (uint32_t)n;
+        else if (strcmp(k, "exp") == 0) p->exp = (uint32_t)n;
     }
     fclose(f);
     if (p->selected >= p->unlocked_count) p->selected = 0;
@@ -128,10 +146,11 @@ int ml_pet_save(const MlPet *p, const char *ini_path) {
     if (!f) return -1;
     fprintf(f, "[pocket]\nstars=%u\nlast_feed_ts=%u\n\n"
                "[collection]\ntotal_feeds=%u\nunlocked_count=%u\nselected=%u\n\n"
-               "[stats]\nhunger=%u\nhappiness=%u\n",
+               "[stats]\nhunger=%u\nhappiness=%u\nexp=%u\n",
             (unsigned)p->stars_bank, (unsigned)p->last_feed_ts,
             (unsigned)p->total_feeds, (unsigned)p->unlocked_count,
-            (unsigned)p->selected, (unsigned)p->hunger, (unsigned)p->happiness);
+            (unsigned)p->selected, (unsigned)p->hunger, (unsigned)p->happiness,
+            (unsigned)p->exp);
     if (fclose(f) != 0) { remove(tmp); return -1; }
     // sdmc (Nintendo FS) refuses rename() onto an existing entry, so drop the
     // old file first. If the rename still fails, fall back to a direct write
@@ -143,10 +162,11 @@ int ml_pet_save(const MlPet *p, const char *ini_path) {
     if (!f) return -1;
     fprintf(f, "[pocket]\nstars=%u\nlast_feed_ts=%u\n\n"
                "[collection]\ntotal_feeds=%u\nunlocked_count=%u\nselected=%u\n\n"
-               "[stats]\nhunger=%u\nhappiness=%u\n",
+               "[stats]\nhunger=%u\nhappiness=%u\nexp=%u\n",
             (unsigned)p->stars_bank, (unsigned)p->last_feed_ts,
             (unsigned)p->total_feeds, (unsigned)p->unlocked_count,
-            (unsigned)p->selected, (unsigned)p->hunger, (unsigned)p->happiness);
+            (unsigned)p->selected, (unsigned)p->hunger, (unsigned)p->happiness,
+            (unsigned)p->exp);
     if (fclose(f) != 0) return -1;
     return 0;
 }

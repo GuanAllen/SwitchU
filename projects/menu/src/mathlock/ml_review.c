@@ -16,11 +16,16 @@ static void trim(char *s) {
     if (p != s) memmove(s, p, n + 1);
 }
 
+/* One entry per line, pipe separated:
+ *   prompt|answer|wrong_count
+ * or, for choice questions (new since v11):
+ *   prompt|answer|wrong_count|type|subject|opt1|opt2|opt3|opt4
+ * The 3-field form stays valid so old review.ini files keep loading. */
 int ml_review_load(MlReviewBook *b, const char *path) {
     ml_review_init(b);
     FILE *f = fopen(path, "r");
     if (!f) return -1;
-    char line[256];
+    char line[2048];
     while (fgets(line, sizeof(line), f)) {
         trim(line);
         if (!line[0] || line[0] == '[' || line[0] == ';' || line[0] == '#') continue;
@@ -34,22 +39,53 @@ int ml_review_load(MlReviewBook *b, const char *path) {
             continue;
         }
         if (key[0] < '1' || key[0] > '9' || key[1] != '\0') continue;
-        /* format: prompt|answer|wrong_count */
-        char *p1 = strchr(val, '|');
-        if (!p1) continue;
-        *p1++ = '\0';
-        char *p2 = strchr(p1, '|');
-        if (!p2) continue;
-        *p2++ = '\0';
+        char *fields[9];
+        int nf = 0;
+        char *p = val;
+        fields[nf++] = p;
+        while (nf < 9) {
+            char *bar = strchr(p, '|');
+            if (!bar) break;
+            *bar = '\0';
+            p = bar + 1;
+            fields[nf++] = p;
+        }
+        if (nf < 2) continue;
         if (b->count >= ML_REVIEW_MAX) continue;
         MlReviewItem *it = &b->items[b->count++];
-        snprintf(it->prompt, sizeof(it->prompt), "%s", val);
-        it->answer = (int32_t)strtol(p1, NULL, 10);
-        it->wrong_count = (uint8_t)(strtoul(p2, NULL, 10) & 0xFF);
+        memset(it, 0, sizeof(*it));
+        snprintf(it->prompt, sizeof(it->prompt), "%s", fields[0]);
+        it->answer = (int32_t)strtol(fields[1], NULL, 10);
+        it->wrong_count = nf >= 3 ? (uint8_t)(strtoul(fields[2], NULL, 10) & 0xFF) : 1;
+        if (it->wrong_count == 0) it->wrong_count = 1;
+        if (nf >= 5) {
+            it->answer_type = (uint8_t)(strtoul(fields[3], NULL, 10) ? 1 : 0);
+            it->subject = (uint8_t)strtoul(fields[4], NULL, 10);
+            for (int i = 0; i < 4; i++) {
+                const char *opt = (5 + i < nf) ? fields[5 + i] : "";
+                snprintf(it->options[i], sizeof(it->options[i]), "%s", opt);
+            }
+            if (it->answer_type == ML_ANSWER_CHOICE && !it->options[0][0])
+                it->answer_type = ML_ANSWER_NUMBER;
+        }
     }
     fclose(f);
     if (b->cursor >= b->count) b->cursor = 0;
     return 0;
+}
+
+static void write_book(FILE *f, const MlReviewBook *b) {
+    fprintf(f, "[review]\ncursor=%u\n", (unsigned)b->cursor);
+    for (uint8_t i = 0; i < b->count; i++) {
+        const MlReviewItem *it = &b->items[i];
+        fprintf(f, "%u=%s|%ld|%u", (unsigned)(i + 1), it->prompt,
+                (long)it->answer, (unsigned)it->wrong_count);
+        if (it->answer_type == ML_ANSWER_CHOICE) {
+            fprintf(f, "|1|%u", (unsigned)it->subject);
+            for (int k = 0; k < 4; k++) fprintf(f, "|%s", it->options[k]);
+        }
+        fputc('\n', f);
+    }
 }
 
 int ml_review_save(const MlReviewBook *b, const char *path) {
@@ -58,14 +94,17 @@ int ml_review_save(const MlReviewBook *b, const char *path) {
     if (n < 0 || (size_t)n >= sizeof(tmp)) return -1;
     FILE *f = fopen(tmp, "w");
     if (!f) return -1;
-    fprintf(f, "[review]\ncursor=%u\n", (unsigned)b->cursor);
-    for (uint8_t i = 0; i < b->count; i++) {
-        const MlReviewItem *it = &b->items[i];
-        fprintf(f, "%u=%s|%ld|%u\n", (unsigned)(i + 1), it->prompt,
-                (long)it->answer, (unsigned)it->wrong_count);
-    }
+    write_book(f, b);
     if (fclose(f) != 0) { remove(tmp); return -1; }
-    if (rename(tmp, path) != 0) { remove(tmp); return -1; }
+    /* sdmc refuses rename() onto an existing file: drop the old one first,
+     * then fall back to a direct rewrite so new mistakes are never lost. */
+    remove(path);
+    if (rename(tmp, path) == 0) return 0;
+    remove(tmp);
+    f = fopen(path, "w");
+    if (!f) return -1;
+    write_book(f, b);
+    if (fclose(f) != 0) return -1;
     return 0;
 }
 
@@ -73,15 +112,27 @@ int ml_review_add(MlReviewBook *b, const MlQuestion *q) {
     if (!b || !q) return -1;
     for (uint8_t i = 0; i < b->count; i++) {
         if (strcmp(b->items[i].prompt, q->prompt) == 0) {
-            if (b->items[i].wrong_count < 255) b->items[i].wrong_count++;
+            MlReviewItem *it = &b->items[i];
+            if (it->wrong_count < 255) it->wrong_count++;
+            /* Refresh the stored shape so old entries gain their choices. */
+            it->answer = q->answer;
+            it->answer_type = q->answer_type == ML_ANSWER_CHOICE ? ML_ANSWER_CHOICE : ML_ANSWER_NUMBER;
+            if (q->subject) it->subject = q->subject;
+            for (int k = 0; k < 4; k++)
+                snprintf(it->options[k], sizeof(it->options[k]), "%s", q->options[k]);
             return 0;
         }
     }
     if (b->count >= ML_REVIEW_MAX) return -1;
     MlReviewItem *it = &b->items[b->count++];
+    memset(it, 0, sizeof(*it));
     snprintf(it->prompt, sizeof(it->prompt), "%s", q->prompt);
     it->answer = q->answer;
     it->wrong_count = 1;
+    it->answer_type = q->answer_type == ML_ANSWER_CHOICE ? ML_ANSWER_CHOICE : ML_ANSWER_NUMBER;
+    it->subject = q->subject;
+    for (int k = 0; k < 4; k++)
+        snprintf(it->options[k], sizeof(it->options[k]), "%s", q->options[k]);
     return 1;
 }
 
@@ -103,11 +154,16 @@ uint8_t ml_review_take(MlReviewBook *b, uint8_t max_items, MlQuestion *out, uint
     uint8_t n = max_items < b->count ? max_items : b->count;
     for (uint8_t i = 0; i < n; i++) {
         uint8_t idx = (uint8_t)((b->cursor + i) % b->count);
+        const MlReviewItem *it = &b->items[idx];
         memset(&out[i], 0, sizeof(out[i]));
-        snprintf(out[i].prompt, sizeof(out[i].prompt), "%s", b->items[idx].prompt);
-        out[i].answer = b->items[idx].answer;
+        snprintf(out[i].prompt, sizeof(out[i].prompt), "%s", it->prompt);
+        out[i].answer = it->answer;
+        out[i].answer_type = it->answer_type;
+        out[i].subject = it->subject;
         out[i].grade = grade;
         out[i].kind = 9; /* review item */
+        for (int k = 0; k < 4; k++)
+            snprintf(out[i].options[k], sizeof(out[i].options[k]), "%s", it->options[k]);
     }
     b->cursor = (uint8_t)((b->cursor + n) % b->count);
     return n;

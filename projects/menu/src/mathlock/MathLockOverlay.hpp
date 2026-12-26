@@ -49,7 +49,19 @@ public:
     void render(nxui::Renderer& ren) override;
 
 private:
-    enum class Phase { Answering, Feedback, RoundFailed, Unlocked, ParentPin };
+    enum class Phase {
+        Answering,
+        Feedback,
+        RoundFailed,
+        Unlocked,
+        ParentPin,      // enter existing parent PIN
+        ParentSetup,    // set / change parent PIN (two entries)
+        ParentMenu,     // parent settings list
+        Dex,            // companion collection (图鉴)
+        ReviewList,     // mistake book list
+        ReviewQuiz,     // retry one mistake
+        ReviewFeedback  // feedback between review questions
+    };
 
     struct PadGeom {
         float boxX, boxY, boxW, boxH;
@@ -60,16 +72,43 @@ private:
     void refreshQuestion();
     void submitAnswer(int32_t value);
     void submitParentPin();
+    void submitPinEntry();
     void finish(bool ok);
     void openParentGate();
+    void saveConfig();
     void handlePadInput(nxui::Input& input, bool touchLive);
     void handlePadKey(int key); // 0-9, -1 backspace, -2 ok
     int hitPadKey(float x, float y) const;
     int hitChoice(float x, float y) const;
     bool hitParentButton(float x, float y) const;
     bool hitPetPanel(float x, float y) const;
+    bool isParentPad() const { return m_phase == Phase::ParentPin || m_phase == Phase::ParentSetup; }
     void advanceAfterFeedback();
     PadGeom padGeom(bool fullCanvas) const;
+
+    // Parent settings menu
+    void openParentMenu();
+    void adjustParentMenu(int dir);
+    void activateParentMenuRow();
+    void handleParentMenuInput(nxui::Input& input, bool touchLive);
+    const char* parentRowLabel(int row) const;
+    std::string parentRowValue(int row) const;
+
+    // Companion collection (图鉴)
+    void openDex();
+    void handleDexInput(nxui::Input& input, bool touchLive);
+    void drawDex(nxui::Renderer& ren);
+
+    // Mistake book + retry
+    void openReviewList();
+    void startReviewQuiz();
+    void loadReviewQuestion();
+    void submitReviewAnswer(int32_t value);
+    void advanceReviewFeedback();
+    void handleReviewListInput(nxui::Input& input, bool touchLive);
+    void handleReviewQuizInput(nxui::Input& input, bool touchLive);
+    void drawReviewList(nxui::Renderer& ren);
+    void drawReviewQuiz(nxui::Renderer& ren);
 
     // Pet companion + ledger + rewards
     void initRoundSession();
@@ -80,12 +119,17 @@ private:
     void appendLedger(const char* event, int delta, const MlQuestion& q, const char* extra);
     int currentPetSpecies() const;
     const char* petSpeciesCn(int index) const;
-    void ensurePetTexture(nxui::Renderer& ren);
-    void drawPetSprite(nxui::Renderer& ren, float cx, float cy, float size, float alpha = 1.f);
+    void ensurePetTexture(nxui::Renderer& ren, int species);
+    void drawPetSprite(nxui::Renderer& ren, float cx, float cy, float size, float alpha = 1.f,
+                       int species = -1);
     float petMood01() const;
+    void drawProgressBar(nxui::Renderer& ren, float x, float y, float w, float h,
+                         float pct, const nxui::Color& fill);
 
     void drawBackdrop(nxui::Renderer& ren);
     void drawHeader(nxui::Renderer& ren, const char* title, const std::string& right);
+    void drawQuestionFor(nxui::Renderer& ren, const MlQuestion& q, bool showParentBtn);
+    void drawChoicesFor(nxui::Renderer& ren, const MlQuestion& q, int focus, bool active);
     void drawQuestion(nxui::Renderer& ren);
     void drawChoices(nxui::Renderer& ren);
     void drawNumberPad(nxui::Renderer& ren, const std::string& value, bool masked, bool fullCanvas);
@@ -95,6 +139,8 @@ private:
     void drawRoundFailed(nxui::Renderer& ren);
     void drawUnlocked(nxui::Renderer& ren);
     void drawParent(nxui::Renderer& ren);
+    void drawParentSetup(nxui::Renderer& ren);
+    void drawParentMenu(nxui::Renderer& ren);
 
     nxui::Font* m_font = nullptr;
     nxui::Font* m_smallFont = nullptr;
@@ -110,6 +156,7 @@ private:
     MlRuntime m_rt{};
     MlReviewBook m_book{};
     MlQuestion m_q{};
+    bool m_qIsReview = false;
 
     int m_correct = 0;
     int m_wrong = 0;
@@ -136,7 +183,23 @@ private:
     int m_petTexSpecies = -1;
     bool m_petTexFailed = false;
 
-    std::string m_input; // typed digits (number answer or parent PIN)
+    // Parent PIN setup / settings menu state
+    int m_pinStage = 0;        // 0 = enter new PIN, 1 = repeat to confirm
+    bool m_pinChange = false;  // true = came from settings menu, false = first-time setup
+    std::string m_pinFirst;
+    int m_menuSel = 0;
+
+    // Dex state
+    int m_dexIndex = 0;
+    // Review state
+    int m_listSel = 0;
+    int m_reviewIdx = 0;
+    MlQuestion m_reviewQ{};
+    bool m_reviewFbOk = false;
+    std::string m_reviewFbText;
+    float m_reviewFbLeft = 0.f;
+
+    std::string m_input; // typed digits (number answer or PIN)
     int m_padFocus = 11;    // 0-8 digits 1..9, 9 backspace, 10 zero, 11 ok
     int m_choiceFocus = 0;  // 0..3
 

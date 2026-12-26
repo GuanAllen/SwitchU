@@ -23,14 +23,22 @@ typedef struct {
     uint8_t  selected;       /* 0..unlocked_count-1 */
     uint8_t  hunger;         /* 20..100, never starves */
     uint8_t  happiness;      /* 20..100, never drops below 20 */
+    uint32_t exp;            /* growth points: +1 per correct answer, +2 per feed */
     uint32_t last_feed_ts;
 } MlPet;
+
+#define ML_PET_EXP_PER_LEVEL 20u
 
 const MlPetSpecies *ml_pet_species(uint8_t index);
 void ml_pet_init(MlPet *p);
 
 /* Add earned stars (caller enforces daily cap). */
 void ml_pet_add_stars(MlPet *p, uint32_t delta);
+/* Add growth points (kept alongside the star bank). */
+void ml_pet_add_exp(MlPet *p, uint32_t delta);
+/* Companion level derived from exp (1..99) and 0..100 progress to next. */
+uint16_t ml_pet_level(const MlPet *p);
+uint8_t  ml_pet_level_progress(const MlPet *p);
 /* Feed 1 star: returns >=0 newly collected species index, 0 = fed (no new),
  * -1 = not enough stars (unlock still succeeds, no error screen for the kid). */
 int  ml_pet_feed(MlPet *p, uint32_t now_sec);

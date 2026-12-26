@@ -222,6 +222,8 @@ void saveState() {
 
 /* ---------------- tiny HTTP client on bsd sockets ---------------- */
 
+bool initNet(); // defined with the worker below
+
 int tcpOpen() {
     if (!g.sock_ok) return -1;
     int fd = -1;

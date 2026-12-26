@@ -1851,15 +1851,11 @@ static uint64_t playBudgetLeftSec() {
 }
 
 /// Mirror the remaining grant to the SD card so the menu can let a wake inside
-/// a paid session skip the quiz. Throttled to 10 s steps unless forced.
-static void publishBudgetLeft(bool force) {
+/// a paid session skip the quiz. Event-driven only (new grant, disarm, time
+/// up, pre-sleep) — no periodic SD writes while playing.
+static void publishBudgetLeft() {
     const uint64_t rem = playBudgetLeftSec();
-    if (g_budgetPublishedLeft != ~0ULL) {
-        const uint64_t diff = rem > g_budgetPublishedLeft
-            ? rem - g_budgetPublishedLeft : g_budgetPublishedLeft - rem;
-        if (diff == 0) return;
-        if (!force && rem != 0 && diff < 10) return;
-    }
+    if (rem == g_budgetPublishedLeft) return;
     g_budgetPublishedLeft = rem;
     if (FILE* f = std::fopen(kBudgetLeftPath, "wb")) {
         std::fprintf(f, "remaining_sec=%llu\n",
@@ -1873,7 +1869,7 @@ static void disarmPlayBudget() {
     g_budgetPlayedNs = 0;
     g_budgetSig[0] = '\0';
     g_budgetLockFired = false;
-    publishBudgetLeft(true);
+    publishBudgetLeft();
 }
 
 static void honorMathBudgetTick() {
@@ -1910,7 +1906,7 @@ static void honorMathBudgetTick() {
         g_budgetGrantNs = static_cast<uint64_t>(minutes) * 60ULL * 1'000'000'000ULL;
         g_budgetPlayedNs = 0;
         g_budgetLockFired = false;
-        publishBudgetLeft(true);
+        publishBudgetLeft();
         switchu::FileLog::log("[budget] new grant %u min", minutes);
     }
     if (g_budgetLockFired || g_budgetGrantNs == 0) return;
@@ -1919,11 +1915,10 @@ static void honorMathBudgetTick() {
     // Clamp the sample: a sleep/suspend gap must not be billed as play time.
     const uint64_t step = deltaNs > kBudgetStepClampNs ? kBudgetStepClampNs : deltaNs;
     g_budgetPlayedNs += step;
-    publishBudgetLeft(false);
     if (g_budgetPlayedNs < g_budgetGrantNs) return;
 
     g_budgetLockFired = true;
-    publishBudgetLeft(true);
+    publishBudgetLeft();
     switchu::FileLog::log("[budget] time up (%u min played) — locking game",
                           static_cast<unsigned>(g_budgetGrantNs / 60'000'000'000ULL));
     if (g_pendingHomeMenuLaunch) return;
@@ -2473,7 +2468,7 @@ static void handleAppletMessages() {
         }
         // Record exactly how much granted time is left before sleeping: the
         // menu reads it on wake to skip the quiz while the session is paid.
-        publishBudgetLeft(true);
+        publishBudgetLeft();
         // With Lock on, steal FG from the game *before* sleep so the wake
         // framebuffer isn't the game (avoids the flash→leave-splash→Lock path).
         // Exception: granted game time is still unused — keep the title warm

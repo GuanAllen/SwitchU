@@ -821,32 +821,13 @@ void requestSavedWifi() {
                 (ip >> 16) & 0xff, (ip >> 24) & 0xff);
         return;
     }
-    NifmNetworkProfileBasicInfo infos[8];
-    std::memset(infos, 0, sizeof(infos));
-    s32 total = 0;
-    Result erc = nifmEnumerateNetworkProfiles(NifmNetworkProfileType_User, infos, 8, &total);
-    syncLog("wifi profiles rc=0x%08x total=%d", static_cast<unsigned>(erc), static_cast<int>(total));
-    if (R_FAILED(erc) || total <= 0) return;
-    int n = total > 8 ? 8 : total;
-    int pick = -1;
-    for (int i = 0; i < n; ++i) {
-        if (infos[i].connection_type == NifmInternetConnectionType_WiFi) { pick = i; break; }
-    }
-    if (pick < 0) pick = 0;
-    char ssid[33];
-    int sl = infos[pick].ssid_len;
-    if (sl < 0) sl = 0;
-    if (sl > 32) sl = 32;
-    std::memcpy(ssid, infos[pick].ssid, static_cast<size_t>(sl));
-    ssid[sl] = '\0';
-
+    // The libnx pinned by CI predates nifmEnumerateNetworkProfiles, so just
+    // create a default request (preset 0x2): nifm itself picks the best saved
+    // profile and brings the link up.
     NifmRequest req;
     Result rc = nifmCreateRequest(&req, true);
-    syncLog("nifm request create rc=0x%08x ssid=%s", static_cast<unsigned>(rc), ssid);
+    syncLog("nifm request create rc=0x%08x", static_cast<unsigned>(rc));
     if (R_FAILED(rc)) return;
-    rc = nifmRequestSetNetworkProfileId(&req, infos[pick].uuid);
-    if (R_FAILED(rc))
-        syncLog("nifm request bind profile rc=0x%08x", static_cast<unsigned>(rc));
     // IRequest cmd 11 = SetConnectionConfirmationOption; 2 = local network,
     // skip the internet reachability check (no Nintendo conntest).
     u8 localOnly = 2;

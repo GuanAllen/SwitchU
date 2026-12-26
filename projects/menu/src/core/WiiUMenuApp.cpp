@@ -11319,14 +11319,8 @@ void WiiUMenuApp::onUpdate(float dt) {
             nxui::AnimationManager::instance().update(dt);
             if (m_sleepHoldSec <= 0.f) {
                 m_sleepHoldSec = 0.f;
-                DebugLog::log("[lock] sleep: hold done, stopping presents");
+                DebugLog::log("[power] sleep: hold done, stopping presents");
                 app().setSleeping(true);
-                // The daemon intentionally skips appletStartSleepSequence on
-                // AppletMessage_Sleep (it must not race our Lock-view handoff).
-                // Drive the sleep transition here, after presents have stopped,
-                // so Horizon sees a quiet applet with no concurrent hid churn.
-                Result sleepRc = appletStartSleepSequence(true);
-                DebugLog::log("[power] appletStartSleepSequence rc=0x%X (after hold)", sleepRc);
             }
             return;
         }
@@ -11363,25 +11357,13 @@ void WiiUMenuApp::enterSystemSleep() {
         m_audio.pause();
     }
 
-    // Lock view becomes the last surface so wake retains it (native wake time
-    // still varies). Daemon waits ~1.5s when lock is enabled — hold long enough
-    // for the enter transition (Dissolve ~1.2s) to finish before presents stop.
-    if (m_config.lockScreenEnabled) {
-        enterLockView(false);
-        if (m_lockViewActive) {
-            if (m_lockScreen)
-                m_lockScreen->refreshNow();
-            m_sleepHoldSec = 1.40f;
-            DebugLog::log("[lock] sleep: holding Lock view for enter transition (1.4s)");
-            return;
-        }
-    }
-
-    // Stop presenting. A loop that keeps submitting frames never lets the
-    // console settle into its low-power sleep state.
+    // Stop presenting immediately. A loop that keeps submitting frames never
+    // lets the console settle into its low-power sleep state. Do not drive the
+    // sleep sequence here (the daemon owns the single appletStartSleepSequence
+    // call) and do not force the Lock view across sleep/wake: normal HOS sleep
+    // and wake must work regardless of our lock/quiz feature.
     app().setSleeping(true);
-    Result sleepRc = appletStartSleepSequence(true);
-    DebugLog::log("[power] appletStartSleepSequence rc=0x%X (no-hold)", sleepRc);
+    DebugLog::log("[power] sleep: presents stopped");
 }
 
 void WiiUMenuApp::leaveSystemSleep() {
@@ -11393,10 +11375,8 @@ void WiiUMenuApp::leaveSystemSleep() {
     app().setSleeping(false);
     switchu::mathlock::syncSetAsleep(false);
 
-    if (m_config.lockScreenEnabled)
-        enterLockView(true);
-    else
-        sampleConsoleBatteryNow();
+    // Stock wake: resume whatever was on screen instead of forcing Lock.
+    sampleConsoleBatteryNow();
     DebugLog::log("[power] wake: lockView=%d", m_lockViewActive ? 1 : 0);
 
     // The vi layer/swapchain goes stale across sleep: PresentQueue::acquireImage

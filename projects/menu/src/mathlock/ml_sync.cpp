@@ -1016,6 +1016,10 @@ void requestSavedWifi() {
     if (R_SUCCEEDED(rc)) {
         bool up = false;
         for (int i = 0; i < 75; ++i) { // at most 15 s
+            if (g_systemAsleep.load()) {
+                syncLog("nifm request aborted: console sleeping");
+                break;
+            }
             svcSleepThread(200000000ULL);
             u32 cur = 0;
             if (R_SUCCEEDED(nifmGetCurrentIpAddress(&cur)) && cur != 0) {

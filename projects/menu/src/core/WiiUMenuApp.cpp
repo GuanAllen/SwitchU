@@ -11370,6 +11370,7 @@ void WiiUMenuApp::leaveSystemSleep() {
     if (!m_systemAsleep)
         return;
     m_systemAsleep = false;
+    m_afterWake = true;
     m_sleepHoldSec = 0.f;
     app().setSleeping(false);
 
@@ -11592,7 +11593,7 @@ bool WiiUMenuApp::beginMathLockGate(bool resumeIntent) {
             focusManager().setFocus(m_mathLockOverlay.get());
         return true;
     }
-    if (!m_mathLockOverlay->begin(resumeIntent))
+    if (!m_mathLockOverlay->begin(resumeIntent, m_afterWake))
         return false;
     if (m_lockScreen) m_lockScreen->setFocusable(false);
     m_lockAuthFlow = LockAuthFlow::Unlock;
@@ -11882,6 +11883,7 @@ void WiiUMenuApp::finishExitLockView(bool resumeSuspended) {
     if (m_parentalLockActive)
         switchu::menu::smi_cmd::parentalDismissLock();
     m_parentalLockActive = false;
+    m_afterWake = false;
     if (resumeSuspended) {
         // Stay on Lock until the title claims the foreground — revealing HOME
         // under a hide() caused a one-frame flash before resume.

@@ -39,8 +39,9 @@ public:
     void setOnSfx(std::function<void(bool ok)> cb) { m_onSfx = std::move(cb); }
 
     /// Opens the gate. Returns false (and stays inactive) when the math lock
-    /// should not run: config missing/disabled, or wake with lock_on_wake=0.
-    bool begin(bool resumeIntent);
+    /// should not run: config missing/disabled, wake with lock_on_wake=0, or a
+    /// wake inside a session that still has granted play time left.
+    bool begin(bool resumeIntent, bool afterWake = false);
     bool isActive() const { return m_active; }
 
     void handleInput(nxui::Input& input);

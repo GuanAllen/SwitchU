@@ -26,6 +26,10 @@ constexpr const char* kNotePath   = "sdmc:/config/mathlock/ota_note.txt";
 // the sysmodule which suspends the running title once the granted minutes are
 // used up. Parent-PIN unlock removes it (no auto-lock for that session).
 constexpr const char* kPlayBudgetPath = "sdmc:/config/mathlock/playtime.ini";
+// Remaining seconds of the current grant, mirrored by the daemon (on grant,
+// every ~10 s of play, and right before sleep). Wake inside a paid session
+// reads it to skip another quiz round.
+constexpr const char* kBudgetLeftPath = "sdmc:/config/mathlock/budget_left.ini";
 constexpr const char* kBankDir    = "sdmc:/config/mathlock/";
 
 // Answering screen geometry (1280x720 reference): question card on top, the
@@ -98,6 +102,19 @@ void writePlayBudget(uint16_t minutes) {
 
 void clearPlayBudget() {
     std::remove(kPlayBudgetPath);
+}
+
+/// Unused granted play seconds published by the daemon (0 when unknown).
+uint32_t readBudgetLeftSec() {
+    FILE* f = std::fopen(kBudgetLeftPath, "rb");
+    if (!f) return 0;
+    char buf[96] = {0};
+    const size_t n = std::fread(buf, 1, sizeof(buf) - 1, f);
+    std::fclose(f);
+    buf[n] = '\0';
+    const char* p = std::strstr(buf, "remaining_sec=");
+    if (!p) return 0;
+    return static_cast<uint32_t>(std::strtoul(p + 14, nullptr, 10));
 }
 
 /// Unbuffered append trace on the SD card: written with fflush+close on every
@@ -252,7 +269,7 @@ void MathLockOverlay::loadFeatures() {
     if (off("sync")) m_featSync = false;
 }
 
-bool MathLockOverlay::begin(bool resumeIntent) {
+bool MathLockOverlay::begin(bool resumeIntent, bool afterWake) {
     // Already on screen: never restart the round (would reset the question,
     // focus and pending input). The gate can be re-entered whenever the Lock
     // screen underneath fires its own unlock action.
@@ -260,14 +277,29 @@ bool MathLockOverlay::begin(bool resumeIntent) {
     loadFeatures();
     m_traceFirstRender = false;
     m_parentUnlocked = false;
-    bootTrace("begin enter resume=%d pet=%d sync=%d", resumeIntent ? 1 : 0,
-              m_featPet ? 1 : 0, m_featSync ? 1 : 0);
+    bootTrace("begin enter resume=%d wake=%d pet=%d sync=%d", resumeIntent ? 1 : 0,
+              afterWake ? 1 : 0, m_featPet ? 1 : 0, m_featSync ? 1 : 0);
     if (ml_config_load(&m_cfg, kConfigPath) != 0) return false;
     bootTrace("config loaded enabled=%d q=%u min=%u", m_cfg.enabled ? 1 : 0,
               static_cast<unsigned>(m_cfg.questions_per_unlock),
               static_cast<unsigned>(m_cfg.min_correct_to_play));
     if (!m_cfg.enabled) return false;
     if (resumeIntent && !m_cfg.lock_on_wake) return false;
+    // Wake inside a session whose granted play time is not used up yet: let
+    // the user back in without another round. A cold boot (afterWake=0, no
+    // restart intent) still quizzes even if leftover time exists on disk.
+    if (resumeIntent || afterWake) {
+        const uint32_t left = readBudgetLeftSec();
+        if (left > 0) {
+            bootTrace("gate skipped: play budget left %u s resume=%d wake=%d",
+                      static_cast<unsigned>(left), resumeIntent ? 1 : 0,
+                      afterWake ? 1 : 0);
+            DebugLog::log("[mathlock] skip quiz: play budget left %u s resume=%d wake=%d",
+                          static_cast<unsigned>(left), resumeIntent ? 1 : 0,
+                          afterWake ? 1 : 0);
+            return false;
+        }
+    }
 
     m_resume = resumeIntent;
     ml_review_init(&m_book);

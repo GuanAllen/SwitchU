@@ -1827,11 +1827,13 @@ static void honorPlayTimerTick() {
 // removes the file, which disarms this timer entirely.
 // ---------------------------------------------------------------------------
 static constexpr const char* kPlayBudgetPath = "sdmc:/config/mathlock/playtime.ini";
+static constexpr const char* kBudgetLeftPath = "sdmc:/config/mathlock/budget_left.ini";
 static constexpr uint64_t kBudgetPollNs = 2'000'000'000ULL;
 static constexpr uint64_t kBudgetStepClampNs = 6'000'000'000ULL;
 static uint64_t g_lastBudgetPollTick = 0;
 static uint64_t g_budgetGrantNs = 0;
 static uint64_t g_budgetPlayedNs = 0;
+static uint64_t g_budgetPublishedLeft = ~0ULL;
 static char g_budgetSig[128] = {};
 static bool g_budgetLockFired = false;
 
@@ -1842,11 +1844,36 @@ static bool playBudgetRemaining() {
         && g_budgetPlayedNs < g_budgetGrantNs;
 }
 
+/// Unused seconds of the current grant (0 when none / time is up).
+static uint64_t playBudgetLeftSec() {
+    if (!playBudgetRemaining()) return 0;
+    return (g_budgetGrantNs - g_budgetPlayedNs) / 1'000'000'000ULL;
+}
+
+/// Mirror the remaining grant to the SD card so the menu can let a wake inside
+/// a paid session skip the quiz. Throttled to 10 s steps unless forced.
+static void publishBudgetLeft(bool force) {
+    const uint64_t rem = playBudgetLeftSec();
+    if (g_budgetPublishedLeft != ~0ULL) {
+        const uint64_t diff = rem > g_budgetPublishedLeft
+            ? rem - g_budgetPublishedLeft : g_budgetPublishedLeft - rem;
+        if (diff == 0) return;
+        if (!force && rem != 0 && diff < 10) return;
+    }
+    g_budgetPublishedLeft = rem;
+    if (FILE* f = std::fopen(kBudgetLeftPath, "wb")) {
+        std::fprintf(f, "remaining_sec=%llu\n",
+                     static_cast<unsigned long long>(rem));
+        std::fclose(f);
+    }
+}
+
 static void disarmPlayBudget() {
     g_budgetGrantNs = 0;
     g_budgetPlayedNs = 0;
     g_budgetSig[0] = '\0';
     g_budgetLockFired = false;
+    publishBudgetLeft(true);
 }
 
 static void honorMathBudgetTick() {
@@ -1883,6 +1910,7 @@ static void honorMathBudgetTick() {
         g_budgetGrantNs = static_cast<uint64_t>(minutes) * 60ULL * 1'000'000'000ULL;
         g_budgetPlayedNs = 0;
         g_budgetLockFired = false;
+        publishBudgetLeft(true);
         switchu::FileLog::log("[budget] new grant %u min", minutes);
     }
     if (g_budgetLockFired || g_budgetGrantNs == 0) return;
@@ -1891,9 +1919,11 @@ static void honorMathBudgetTick() {
     // Clamp the sample: a sleep/suspend gap must not be billed as play time.
     const uint64_t step = deltaNs > kBudgetStepClampNs ? kBudgetStepClampNs : deltaNs;
     g_budgetPlayedNs += step;
+    publishBudgetLeft(false);
     if (g_budgetPlayedNs < g_budgetGrantNs) return;
 
     g_budgetLockFired = true;
+    publishBudgetLeft(true);
     switchu::FileLog::log("[budget] time up (%u min played) — locking game",
                           static_cast<unsigned>(g_budgetGrantNs / 60'000'000'000ULL));
     if (g_pendingHomeMenuLaunch) return;
@@ -2441,6 +2471,9 @@ static void handleAppletMessages() {
             g_pendingHomeMenuMode = smi::MenuStartMode::MainMenu;
             g_pendingHomeMenuLockWake = 0;
         }
+        // Record exactly how much granted time is left before sleeping: the
+        // menu reads it on wake to skip the quiz while the session is paid.
+        publishBudgetLeft(true);
         // With Lock on, steal FG from the game *before* sleep so the wake
         // framebuffer isn't the game (avoids the flash→leave-splash→Lock path).
         // Exception: granted game time is still unused — keep the title warm

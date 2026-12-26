@@ -1071,6 +1071,9 @@ private:
     bool m_showWireframe     = false;
     // Console sleep: set by the daemon's sleep notification, cleared on wake.
     bool m_systemAsleep      = false;
+    // True between a console wake and leaving the Lock view: MathLock may skip
+    // the quiz when the daemon still reports granted play time left.
+    bool m_afterWake         = false;
     bool m_musicWasPlayingBeforeSleep = false;
     // After recreateSwapchain, underscan / music / cursor run over a few frames
     // so a hang in any of them still leaves "console awake" + step logs.

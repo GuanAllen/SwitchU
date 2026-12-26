@@ -809,6 +809,71 @@ void logLocalNet() {
                 mask & 0xff, (mask >> 8) & 0xff, (mask >> 16) & 0xff, (mask >> 24) & 0xff);
 }
 
+// Bring up a saved Wi-Fi profile without sending the user to system settings.
+// Stock qlaunch asks nifm for a network on boot; our menu has to do it itself.
+// We request the "Local" confirmation option so the console only joins the LAN
+// and never runs Nintendo's internet connection test.
+void requestSavedWifi() {
+    if (!g.nifm_ok) return;
+    u32 ip = 0;
+    if (R_SUCCEEDED(nifmGetCurrentIpAddress(&ip)) && ip != 0) {
+        syncLog("wifi already up ip=%u.%u.%u.%u", ip & 0xff, (ip >> 8) & 0xff,
+                (ip >> 16) & 0xff, (ip >> 24) & 0xff);
+        return;
+    }
+    NifmNetworkProfileBasicInfo infos[8];
+    std::memset(infos, 0, sizeof(infos));
+    s32 total = 0;
+    Result erc = nifmEnumerateNetworkProfiles(NifmNetworkProfileType_User, infos, 8, &total);
+    syncLog("wifi profiles rc=0x%08x total=%d", static_cast<unsigned>(erc), static_cast<int>(total));
+    if (R_FAILED(erc) || total <= 0) return;
+    int n = total > 8 ? 8 : total;
+    int pick = -1;
+    for (int i = 0; i < n; ++i) {
+        if (infos[i].connection_type == NifmInternetConnectionType_WiFi) { pick = i; break; }
+    }
+    if (pick < 0) pick = 0;
+    char ssid[33];
+    int sl = infos[pick].ssid_len;
+    if (sl < 0) sl = 0;
+    if (sl > 32) sl = 32;
+    std::memcpy(ssid, infos[pick].ssid, static_cast<size_t>(sl));
+    ssid[sl] = '\0';
+
+    NifmRequest req;
+    Result rc = nifmCreateRequest(&req, true);
+    syncLog("nifm request create rc=0x%08x ssid=%s", static_cast<unsigned>(rc), ssid);
+    if (R_FAILED(rc)) return;
+    rc = nifmRequestSetNetworkProfileId(&req, infos[pick].uuid);
+    if (R_FAILED(rc))
+        syncLog("nifm request bind profile rc=0x%08x", static_cast<unsigned>(rc));
+    // IRequest cmd 11 = SetConnectionConfirmationOption; 2 = local network,
+    // skip the internet reachability check (no Nintendo conntest).
+    u8 localOnly = 2;
+    serviceAssumeDomain(&req.s);
+    Result orc = serviceDispatchIn(&req.s, 11, localOnly);
+    if (R_FAILED(orc))
+        syncLog("nifm request local-only opt rc=0x%08x", static_cast<unsigned>(orc));
+    rc = nifmRequestSubmit(&req);
+    syncLog("nifm request submit rc=0x%08x", static_cast<unsigned>(rc));
+    if (R_SUCCEEDED(rc)) {
+        for (int i = 0; i < 100; ++i) { // at most 20 s
+            svcSleepThread(200000000ULL);
+            NifmRequestState st = NifmRequestState_Invalid;
+            nifmGetRequestState(&req, &st);
+            if (st != NifmRequestState_OnHold && st != NifmRequestState_Unknown1) {
+                Result rr = nifmGetResult(&req);
+                syncLog("nifm request done state=%d result=0x%08x after=%dms",
+                        static_cast<int>(st), static_cast<unsigned>(rr), (i + 1) * 200);
+                break;
+            }
+            if (i == 99)
+                syncLog("nifm request still pending after 20s");
+        }
+    }
+    nifmRequestClose(&req);
+}
+
 void workerMain() {
     // Let the applet / network stack settle after the menu appears.
     for (int i = 0; i < 3; ++i) svcSleepThread(1000000000ULL);
@@ -817,6 +882,9 @@ void workerMain() {
     if (fileSize(kLogPath) > kLogMax) std::remove(kLogPath);
 
     initNet();
+    if (g.nifm_ok) requestSavedWifi();
+    if (!g.sock_ok && initNet())
+        syncLog("network services ready");
     loadServer();
     loadToken(true);
     loadState();

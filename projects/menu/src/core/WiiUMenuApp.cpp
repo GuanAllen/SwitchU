@@ -10869,6 +10869,13 @@ void WiiUMenuApp::buildGrid() {
         handleLockAuthDone(resume ? PA::UnlockResume : PA::UnlockHome);
     });
 
+    // LAN sync (heartbeat / ledger / downlink / OTA) starts with the menu
+    // itself, not only after a quiz round: even a boot that never shows the
+    // lock gate should report the console online. Idempotent; features.ini
+    // [features] sync=0 keeps it off.
+    if (switchu::mathlock::MathLockOverlay::configEnabled())
+        switchu::mathlock::syncEnsureStarted();
+
     m_overlayLayer->addChild(m_homeLayoutMenu);
     m_overlayLayer->addChild(m_contextMenu);
     m_overlayLayer->addChild(m_dialog);

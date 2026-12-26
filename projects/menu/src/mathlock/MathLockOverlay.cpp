@@ -597,9 +597,10 @@ void MathLockOverlay::finish(bool ok) {
     }
     DebugLog::log("[mathlock] gate passed resume=%d", resume ? 1 : 0);
     bootTrace("gate passed resume=%d sync=%d", resume ? 1 : 0, m_featSync ? 1 : 0);
-    // Background NAS sync (heartbeat + ledger + downlink + menu OTA) starts
-    // only once the gate is passed, so the lock screen itself never depends
-    // on the network thread.
+    // Idempotent fallback: the sync worker is normally started when the menu
+    // boots (WiiUMenuApp), independent of the lock gate. Keeping this call
+    // lets a features.ini edit that enables sync mid-session start it after
+    // the next unlock. The lock screen itself never depends on the network.
     if (m_featSync) syncEnsureStarted();
     if (m_onSfx) m_onSfx(true);
     auto cb = m_onDone;

@@ -867,8 +867,29 @@ void workerEntry(void*) {
 }
 } // namespace
 
+// features.ini [features] sync=0 turns the whole sync worker off. Missing file
+// or missing key means enabled. Checked every time syncEnsureStarted() is
+// called so the feature can be enabled later without restarting the menu.
+bool syncFeatureEnabled() {
+    FILE* f = std::fopen("sdmc:/config/mathlock/features.ini", "rb");
+    if (!f) return true;
+    char buf[512];
+    const size_t n = std::fread(buf, 1, sizeof(buf) - 1, f);
+    std::fclose(f);
+    buf[n] = '\0';
+    const char* p = std::strstr(buf, "sync");
+    if (!p) return true;
+    p += 4;
+    while (*p == ' ' || *p == '\t') ++p;
+    if (*p != '=') return true;
+    ++p;
+    while (*p == ' ' || *p == '\t') ++p;
+    return !(*p == '0' || *p == 'f' || *p == 'F' || *p == 'n' || *p == 'N');
+}
+
 void syncEnsureStarted() {
     if (g_started) return;
+    if (!syncFeatureEnabled()) return;
     g_started = true;
     // libnx threadCreate instead of std::thread: no heap allocation for the
     // stack, no exception path, and a failure is reported without touching

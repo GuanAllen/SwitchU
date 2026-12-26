@@ -49,6 +49,9 @@ constexpr const char* kMenuPrevPath = "sdmc:/switch/SwitchU/bin/menu/main.prev";
 constexpr const char* kMenuTmpPath  = "sdmc:/switch/SwitchU/bin/menu/main.ota";
 constexpr const char* kNotePath     = "sdmc:/config/mathlock/ota_note.txt";
 constexpr const char* kLogPath      = "sdmc:/config/mathlock/sync.log";
+constexpr const char* kTracePath    = "sdmc:/config/mathlock/boot_trace.log";
+constexpr const char* kMenuLogPath  = "sdmc:/config/SwitchU/menu.log";
+constexpr const char* kDaemonLogPath= "sdmc:/config/SwitchU/daemon.log";
 
 constexpr int         kDefaultPort = 8000;
 constexpr const char* kClientName  = "switchu-menu";
@@ -78,7 +81,6 @@ struct State {
     char ota_ver[64] = {0};
     char menu_ota_ver[64] = {0};
     uint64_t ledger_off = 0;
-    uint64_t log_up_size = 0;
     uint32_t log_retry_tick = 0;
     // response headers captured by http_get_to_file
     int  hdr_cfg_ver = -1;
@@ -773,25 +775,49 @@ int drainLedger() {
     return sentAny;
 }
 
+struct LogSource {
+    const char* path;
+    const char* name;
+    uint64_t lastSize = 0;
+};
+
+// Logs pushed to the NAS so the parent/AI can debug without pulling the SD
+// card. Each source lands as its own named file on the NAS (LOG_DIR/<name>.log),
+// readable via GET /api/v1/device/log?name=<name>. Only the tail (last kLogTail
+// bytes) is sent, and only when the file grew since the previous upload; a
+// shrunk file (log rotation) resets lastSize to 0 and re-sends on the next tick.
+LogSource g_logs[] = {
+    { kLogPath,       "switchu-sync",   0 },
+    { kTracePath,     "switchu-boot",   0 },
+    { kMenuLogPath,   "switchu-menu",   0 },
+    { kDaemonLogPath, "switchu-daemon", 0 },
+};
+
 int uploadLogIfChanged(uint32_t tick) {
-    uint64_t sz = fileSize(kLogPath);
-    if (sz == 0 || sz == g.log_up_size) return 0;
     if (tick < g.log_retry_tick) return 0;
-    size_t want = sz > kLogTail ? kLogTail : static_cast<size_t>(sz);
-    FILE* f = std::fopen(kLogPath, "rb");
-    if (!f) return -1;
-    if (std::fseek(f, static_cast<long>(sz - want), SEEK_SET) != 0) { std::fclose(f); return -1; }
-    size_t n = std::fread(g.body, 1, want, f);
-    std::fclose(f);
-    if (n == 0) return -1;
-    int rc = httpPostRaw("/api/v1/device/log?name=switchu-sync", "text/plain; charset=utf-8",
-                         g.body, n);
-    if (rc == 0) {
-        g.log_up_size = sz;
-        return 1;
+    int uploaded = 0;
+    for (auto& src : g_logs) {
+        uint64_t sz = fileSize(src.path);
+        if (sz == 0 || sz == src.lastSize) continue;
+        size_t want = sz > kLogTail ? kLogTail : static_cast<size_t>(sz);
+        FILE* f = std::fopen(src.path, "rb");
+        if (!f) continue;
+        if (std::fseek(f, static_cast<long>(sz - want), SEEK_SET) != 0) { std::fclose(f); continue; }
+        size_t n = std::fread(g.body, 1, want, f);
+        std::fclose(f);
+        if (n == 0) continue;
+        char q[96];
+        std::snprintf(q, sizeof(q), "/api/v1/device/log?name=%s", src.name);
+        int rc = httpPostRaw(q, "text/plain; charset=utf-8", g.body, n);
+        if (rc == 0) {
+            src.lastSize = sz;
+            uploaded = 1;
+        } else {
+            g.log_retry_tick = tick + kLogRetrySec;
+            break; // NAS unreachable: stop, retry after the backoff window
+        }
     }
-    g.log_retry_tick = tick + kLogRetrySec;
-    return -1;
+    return uploaded;
 }
 
 /* ---------------- worker thread ---------------- */

@@ -1835,6 +1835,13 @@ static uint64_t g_budgetPlayedNs = 0;
 static char g_budgetSig[128] = {};
 static bool g_budgetLockFired = false;
 
+/// True while the current MathLock grant still has unused game time. Wakes
+/// and short sleeps inside a paid session must not ask the quiz again.
+static bool playBudgetRemaining() {
+    return g_budgetGrantNs != 0 && !g_budgetLockFired
+        && g_budgetPlayedNs < g_budgetGrantNs;
+}
+
 static void disarmPlayBudget() {
     g_budgetGrantNs = 0;
     g_budgetPlayedNs = 0;
@@ -2436,6 +2443,18 @@ static void handleAppletMessages() {
         }
         // With Lock on, steal FG from the game *before* sleep so the wake
         // framebuffer isn't the game (avoids the flash→leave-splash→Lock path).
+        // Exception: granted game time is still unused — keep the title warm
+        // and skip the Lock screen so wake returns straight to the game.
+        if (g_lockScreenEnabled.load() && playBudgetRemaining()
+                && daemon::app::isRunning() && !daemon::menu_la::isActive()) {
+            switchu::FileLog::log(
+                "[ae] pre-sleep: play budget left (played=%llus grant=%llus) — skip LockScreen",
+                static_cast<unsigned long long>(g_budgetPlayedNs / 1'000'000'000ULL),
+                static_cast<unsigned long long>(g_budgetGrantNs / 1'000'000'000ULL));
+            daemon::app::onHomeSuspend();
+            startSleepSequence("applet-sleep");
+            break;
+        }
         if (g_lockScreenEnabled.load() && daemon::app::isRunning()
                 && !daemon::menu_la::isActive()) {
             switchu::FileLog::log(
@@ -2469,7 +2488,11 @@ static void handleAppletMessages() {
         g_batteryRefreshPending.store(true);
         // True lock: with Lock Screen on (or PlayGuard parental lockout), never
         // drop straight into a suspended game. Open LockScreen; resume after unlock.
-        if ((g_lockScreenEnabled.load() || g_parentalLockActive.load())
+        // Exception: granted MathLock time is still left — resume straight into
+        // the game without another quiz.
+        const bool wakeBudgetLeft = playBudgetRemaining();
+        if ((g_parentalLockActive.load()
+                || (g_lockScreenEnabled.load() && !wakeBudgetLeft))
                 && daemon::app::isRunning()
                 && !daemon::menu_la::isActive()) {
             switchu::FileLog::log(
@@ -2492,6 +2515,14 @@ static void handleAppletMessages() {
             break;
         }
         if (daemon::app::isRunning() && !daemon::menu_la::isActive()) {
+            if (wakeBudgetLeft) {
+                // Don't bill the sleep gap to the play budget.
+                g_lastBudgetPollTick = armGetSystemTick();
+                switchu::FileLog::log(
+                    "[ae] wake: play budget left (%llus of %llus used) — resume without LockScreen",
+                    static_cast<unsigned long long>(g_budgetPlayedNs / 1'000'000'000ULL),
+                    static_cast<unsigned long long>(g_budgetGrantNs / 1'000'000'000ULL));
+            }
             Result rc = daemon::app::resume();
             if (R_FAILED(rc)) {
                 switchu::FileLog::log("[ae] wake resume FAIL: 0x%X", rc);

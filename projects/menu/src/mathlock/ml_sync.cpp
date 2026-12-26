@@ -24,6 +24,7 @@
 #include <sys/socket.h>
 #include <sys/time.h>
 #include <atomic>
+#include <dirent.h>
 #include <thread>
 #include <unistd.h>
 
@@ -52,6 +53,7 @@ constexpr const char* kLogPath      = "sdmc:/config/mathlock/sync.log";
 constexpr const char* kTracePath    = "sdmc:/config/mathlock/boot_trace.log";
 constexpr const char* kMenuLogPath  = "sdmc:/config/SwitchU/menu.log";
 constexpr const char* kDaemonLogPath= "sdmc:/config/SwitchU/daemon.log";
+constexpr const char* kCrashDir     = "sdmc:/atmosphere/crash_reports";
 
 constexpr int         kDefaultPort = 8000;
 constexpr const char* kClientName  = "switchu-menu";
@@ -82,6 +84,7 @@ struct State {
     char menu_ota_ver[64] = {0};
     uint64_t ledger_off = 0;
     uint32_t log_retry_tick = 0;
+    char last_crash_name[128] = {0};
     // response headers captured by http_get_to_file
     int  hdr_cfg_ver = -1;
     char hdr_bank_ver[96] = {0};
@@ -820,6 +823,55 @@ int uploadLogIfChanged(uint32_t tick) {
     return uploaded;
 }
 
+// Atmosphere creport writes <timestamp>_<program_id>.log to this directory.
+// When the menu crashes its sync worker dies with it, so the newest report is
+// uploaded on the next boot; no SD card pull is needed to diagnose the crash.
+static char s_crashBuf[65536];
+
+void uploadCrashReportIfAny(uint32_t tick) {
+    if (tick % 10 != 0) return;
+    DIR* d = opendir(kCrashDir);
+    if (!d) return;
+    char best[128] = {0};
+    struct dirent* e = nullptr;
+    while ((e = readdir(d)) != nullptr) {
+        const char* n = e->d_name;
+        size_t len = std::strlen(n);
+        if (len < 5 || len >= sizeof(best)) continue;
+        if (std::strcmp(n + len - 4, ".log") != 0) continue;
+        if (best[0] == 0 || std::strcmp(n, best) > 0) std::strcpy(best, n);
+    }
+    closedir(d);
+    if (best[0] == 0 || std::strcmp(best, g.last_crash_name) == 0) return;
+    char path[256];
+    std::snprintf(path, sizeof(path), "%s/%s", kCrashDir, best);
+    uint64_t sz = fileSize(path);
+    if (sz == 0) return;
+    FILE* f = std::fopen(path, "rb");
+    if (!f) return;
+    size_t n = 0;
+    if (sz <= sizeof(s_crashBuf)) {
+        n = std::fread(s_crashBuf, 1, static_cast<size_t>(sz), f);
+    } else {
+        // Keep both the header (exception type / PC) and the tail (module list).
+        size_t head = sizeof(s_crashBuf) / 2;
+        size_t tail = sizeof(s_crashBuf) - head;
+        n = std::fread(s_crashBuf, 1, head, f);
+        if (std::fseek(f, static_cast<long>(sz - tail), SEEK_SET) == 0)
+            n += std::fread(s_crashBuf + n, 1, tail, f);
+    }
+    std::fclose(f);
+    if (n == 0) return;
+    int rc = httpPostRaw("/api/v1/device/log?name=switchu-crash", "text/plain; charset=utf-8",
+                         s_crashBuf, n);
+    if (rc == 0) {
+        std::strncpy(g.last_crash_name, best, sizeof(g.last_crash_name) - 1);
+        g.last_crash_name[sizeof(g.last_crash_name) - 1] = '\0';
+        syncLog("crash report uploaded: %s (%llu bytes, sent %zu)", best,
+                static_cast<unsigned long long>(sz), n);
+    }
+}
+
 /* ---------------- worker thread ---------------- */
 
 // Same init path the Theme Shop already uses inside this applet
@@ -1002,6 +1054,7 @@ void workerMain() {
                 }
                 drainLedger();
                 uploadLogIfChanged(tick);
+                uploadCrashReportIfAny(tick);
             }
         }
         } // !g_systemAsleep

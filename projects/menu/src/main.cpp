@@ -581,7 +581,11 @@ extern "C" void __appInit(void) {
         rc = fsdevMountSdmc();
     }
 
-    switchu::FileLog::open("menu");
+    // shareable=true closes menu.log after each batch (like daemon.log), so the
+    // LAN sync worker can read its tail and upload it to the NAS without pulling
+    // the SD card. With shareable=false the ofstream stays open for the whole
+    // session and sdmc refuses a second reader handle.
+    switchu::FileLog::open("menu", /*shareable=*/true);
     DebugLog::openFileLog();
     DebugLog::log("[menu] __appInit complete (sd mount: 0x%X)", rc);
     DebugLog::log("[time] timeInitialize rc=0x%X", timeRc);

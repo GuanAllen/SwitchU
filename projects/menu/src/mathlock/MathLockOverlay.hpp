@@ -117,6 +117,14 @@ private:
     bool m_pendingUnlock = false;
     bool m_pendingRoundFailed = false;
 
+    // Runtime feature switches read from sdmc:/config/mathlock/features.ini
+    // (pet=0 / sync=0). Default on; lets a build be bisected on the console
+    // without recompiling if a new component misbehaves at boot.
+    bool m_featPet = true;
+    bool m_featSync = true;
+    bool m_traceFirstRender = false;
+    void loadFeatures();
+
     // Companion pet (stars bank / feeding / collection)
     MlPet m_pet{};
     uint32_t m_eventSeq = 0;

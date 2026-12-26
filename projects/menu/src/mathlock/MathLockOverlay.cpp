@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -17,6 +18,8 @@ namespace {
 constexpr const char* kConfigPath = "sdmc:/config/mathlock/config.ini";
 constexpr const char* kReviewPath = "sdmc:/config/mathlock/review.ini";
 constexpr const char* kPetPath    = "sdmc:/config/mathlock/pet.ini";
+constexpr const char* kFeaturesPath = "sdmc:/config/mathlock/features.ini";
+constexpr const char* kTracePath  = "sdmc:/config/mathlock/boot_trace.log";
 constexpr const char* kLedgerPath = "sdmc:/config/mathlock/ledger.jsonl";
 constexpr const char* kNotePath   = "sdmc:/config/mathlock/ota_note.txt";
 constexpr const char* kBankDir    = "sdmc:/config/mathlock/";
@@ -56,6 +59,20 @@ const char* const kPetCnNames[ML_PET_SPRITE_COUNT] = {
     "可达鸭", "卡比兽", "梦幻", "妙蛙草", "火恐龙", "卡咪龟", "雷丘", "水伊布",
     "雷伊布", "火伊布", "妙蛙花", "喷火龙", "水箭龟", "超梦"
 };
+
+/// Unbuffered append trace on the SD card: written with fflush+close on every
+/// call so a hard crash still leaves the last reached milestone on disk.
+void bootTrace(const char* fmt, ...) {
+    FILE* f = std::fopen(kTracePath, "a");
+    if (!f) return;
+    va_list ap;
+    va_start(ap, fmt);
+    std::vfprintf(f, fmt, ap);
+    va_end(ap);
+    std::fputc('\n', f);
+    std::fflush(f);
+    std::fclose(f);
+}
 
 uint64_t nowNs() {
     struct timespec ts {};
@@ -172,8 +189,38 @@ void MathLockOverlay::setCanvasSize(float w, float h) {
     setRect({0.f, 0.f, m_canvasW, m_canvasH});
 }
 
+void MathLockOverlay::loadFeatures() {
+    m_featPet = true;
+    m_featSync = true;
+    FILE* f = std::fopen(kFeaturesPath, "rb");
+    if (!f) return;
+    char buf[512];
+    const size_t n = std::fread(buf, 1, sizeof(buf) - 1, f);
+    std::fclose(f);
+    buf[n] = '\0';
+    auto off = [&](const char* key) -> bool {
+        const char* p = std::strstr(buf, key);
+        if (!p) return false;
+        p += std::strlen(key);
+        while (*p == ' ' || *p == '\t') ++p;
+        if (*p != '=') return false;
+        ++p;
+        while (*p == ' ' || *p == '\t') ++p;
+        return *p == '0' || *p == 'f' || *p == 'F' || *p == 'n' || *p == 'N';
+    };
+    if (off("pet")) m_featPet = false;
+    if (off("sync")) m_featSync = false;
+}
+
 bool MathLockOverlay::begin(bool resumeIntent) {
+    loadFeatures();
+    m_traceFirstRender = false;
+    bootTrace("begin enter resume=%d pet=%d sync=%d", resumeIntent ? 1 : 0,
+              m_featPet ? 1 : 0, m_featSync ? 1 : 0);
     if (ml_config_load(&m_cfg, kConfigPath) != 0) return false;
+    bootTrace("config loaded enabled=%d q=%u min=%u", m_cfg.enabled ? 1 : 0,
+              static_cast<unsigned>(m_cfg.questions_per_unlock),
+              static_cast<unsigned>(m_cfg.min_correct_to_play));
     if (!m_cfg.enabled) return false;
     if (resumeIntent && !m_cfg.lock_on_wake) return false;
 
@@ -182,8 +229,10 @@ bool MathLockOverlay::begin(bool resumeIntent) {
     ml_review_load(&m_book, kReviewPath);
     m_rt = MlRuntime{};
     ml_runtime_reset(&m_rt, &m_cfg, nowNs());
+    bootTrace("review+runtime ready");
 
     initRoundSession();
+    bootTrace("round session ready");
 
     m_toast.clear();
     m_toastLeft = 0.f;
@@ -203,11 +252,14 @@ bool MathLockOverlay::begin(bool resumeIntent) {
         std::remove(kNotePath);
     }
     startRound();
+    bootTrace("round started qid=%u subject=%u type=%u", static_cast<unsigned>(m_q.qid),
+              static_cast<unsigned>(m_q.subject), static_cast<unsigned>(m_q.answer_type));
 
     m_active = true;
     setVisible(true);
     m_waitRelease = true;
     m_suppressOpenTouch = true;
+    bootTrace("begin done active=1");
     DebugLog::log("[mathlock] gate open resume=%d grade=%u Q=%u min=%u subject_mask=0x%02x "
                   "pet=%d stars=%u unlocked=%u",
                   resumeIntent ? 1 : 0, static_cast<unsigned>(m_cfg.grade),
@@ -223,28 +275,35 @@ bool MathLockOverlay::begin(bool resumeIntent) {
 
 void MathLockOverlay::initRoundSession() {
     const uint32_t nowSec = static_cast<uint32_t>(std::time(nullptr));
-    bool hadPetFile = false;
-    if (FILE* pf = std::fopen(kPetPath, "rb")) {
-        hadPetFile = true;
-        std::fclose(pf);
+    if (m_featPet) {
+        bootTrace("pet: load start");
+        bool hadPetFile = false;
+        if (FILE* pf = std::fopen(kPetPath, "rb")) {
+            hadPetFile = true;
+            std::fclose(pf);
+        }
+        ml_pet_load(&m_pet, kPetPath);
+        bool dirty = !hadPetFile;
+        if (m_pet.last_feed_ts == 0 || m_pet.last_feed_ts > nowSec + 86400u) {
+            // First run (or a wall clock that jumped backwards): start the slow
+            // hunger decay from now instead of letting it floor at 20.
+            m_pet.last_feed_ts = nowSec;
+            dirty = true;
+        }
+        if (!hadPetFile && m_cfg.pet_species < m_pet.unlocked_count) {
+            m_pet.selected = m_cfg.pet_species;
+        }
+        if (m_cfg.pet_unlock_all && m_pet.unlocked_count < ML_PET_SPRITE_COUNT) {
+            ml_pet_set_unlock_all(&m_pet, 1);
+            dirty = true;
+        }
+        if (m_pet.selected >= m_pet.unlocked_count) m_pet.selected = 0;
+        bootTrace("pet: loaded dirty=%d unlocked=%u bank=%u", dirty ? 1 : 0,
+                  static_cast<unsigned>(m_pet.unlocked_count),
+                  static_cast<unsigned>(m_pet.stars_bank));
+        if (dirty) savePet();
+        bootTrace("pet: save done");
     }
-    ml_pet_load(&m_pet, kPetPath);
-    bool dirty = !hadPetFile;
-    if (m_pet.last_feed_ts == 0 || m_pet.last_feed_ts > nowSec + 86400u) {
-        // First run (or a wall clock that jumped backwards): start the slow
-        // hunger decay from now instead of letting it floor at 20.
-        m_pet.last_feed_ts = nowSec;
-        dirty = true;
-    }
-    if (!hadPetFile && m_cfg.pet_species < m_pet.unlocked_count) {
-        m_pet.selected = m_cfg.pet_species;
-    }
-    if (m_cfg.pet_unlock_all && m_pet.unlocked_count < ML_PET_SPRITE_COUNT) {
-        ml_pet_set_unlock_all(&m_pet, 1);
-        dirty = true;
-    }
-    if (m_pet.selected >= m_pet.unlocked_count) m_pet.selected = 0;
-    if (dirty) savePet();
 
     // Recover the highest event_id already in ledger.jsonl so ids stay unique
     // across reboots (NAS ingest is idempotent on (device_id, event_id)).
@@ -286,6 +345,7 @@ float MathLockOverlay::petMood01() const {
 }
 
 void MathLockOverlay::feedPet() {
+    if (!m_featPet) return;
     const uint32_t nowSec = static_cast<uint32_t>(std::time(nullptr));
     const int r = ml_pet_feed(&m_pet, nowSec);
     if (r < 0) {
@@ -310,6 +370,7 @@ void MathLockOverlay::feedPet() {
 }
 
 void MathLockOverlay::switchPet(int delta) {
+    if (!m_featPet) return;
     const int prev = currentPetSpecies();
     const int next = ml_pet_select(&m_pet, delta);
     if (next < 0 || next == prev) return;
@@ -389,10 +450,11 @@ void MathLockOverlay::finish(bool ok) {
     if (!ok) return;
     const bool resume = m_resume;
     DebugLog::log("[mathlock] gate passed resume=%d", resume ? 1 : 0);
+    bootTrace("gate passed resume=%d sync=%d", resume ? 1 : 0, m_featSync ? 1 : 0);
     // Background NAS sync (heartbeat + ledger + downlink + menu OTA) starts
     // only once the gate is passed, so the lock screen itself never depends
     // on the network thread.
-    syncEnsureStarted();
+    if (m_featSync) syncEnsureStarted();
     if (m_onSfx) m_onSfx(true);
     auto cb = m_onDone;
     if (cb) cb(resume);
@@ -570,6 +632,7 @@ bool MathLockOverlay::hitParentButton(float x, float y) const {
 }
 
 bool MathLockOverlay::hitPetPanel(float x, float y) const {
+    if (!m_featPet) return false;
     return x >= kPanelX && x <= kPanelX + kPanelW && y >= kPanelY && y <= kPanelY + kPanelH;
 }
 
@@ -758,15 +821,18 @@ void MathLockOverlay::ensurePetTexture(nxui::Renderer& ren) {
             dst[i * 4 + 3] = static_cast<uint8_t>(((p >> 12) & 0xF) * 17);
         }
     }
+    bootTrace("pet texture: decode done species=%d, uploading", species);
     if (m_petTex.loadFromPixels(ren.gpu(), ren, atlas,
                                 ML_PET_SPRITE_W, ML_PET_SPRITE_H * ML_PET_ANIM_FRAMES)) {
         m_petTexSpecies = species;
         m_petTexFailed = false;
+        bootTrace("pet texture: uploaded ok");
     } else {
         // Remember the failure for this species too, otherwise every frame
         // retries the upload (stalls the frame + spams the log).
         m_petTexSpecies = species;
         m_petTexFailed = true;
+        bootTrace("pet texture: upload FAILED");
         DebugLog::log("[mathlock] pet texture load failed species=%d", species);
     }
 }
@@ -930,6 +996,7 @@ void MathLockOverlay::drawNumberPad(nxui::Renderer& ren, const std::string& valu
 }
 
 void MathLockOverlay::drawPetPanel(nxui::Renderer& ren) {
+    if (!m_featPet) return;
     auto* font = m_font;
     auto* small = m_smallFont ? m_smallFont : m_font;
     if (!font || !small) return;
@@ -1023,7 +1090,7 @@ void MathLockOverlay::drawUnlocked(nxui::Renderer& ren) {
     if (!font) return;
 
     // Companion on the left, reward summary on the right.
-    drawPetSprite(ren, m_canvasW * 0.5f - 250.f, m_canvasH * 0.5f - 16.f, 288.f);
+    if (m_featPet) drawPetSprite(ren, m_canvasW * 0.5f - 250.f, m_canvasH * 0.5f - 16.f, 288.f);
     const float tx = m_canvasW * 0.5f - 60.f;
     font->draw(ren, "太棒了，解锁成功！", {tx, 196.f}, kGood, 1.3f);
 
@@ -1064,6 +1131,10 @@ void MathLockOverlay::drawParent(nxui::Renderer& ren) {
 
 void MathLockOverlay::render(nxui::Renderer& ren) {
     if (!m_active) return;
+    if (!m_traceFirstRender) {
+        m_traceFirstRender = true;
+        bootTrace("first render phase=%d pet=%d", static_cast<int>(m_phase), m_featPet ? 1 : 0);
+    }
     switch (m_phase) {
     case Phase::RoundFailed:
         drawRoundFailed(ren);

@@ -348,6 +348,7 @@ void MathLockOverlay::feedPet() {
     if (!m_featPet) return;
     const uint32_t nowSec = static_cast<uint32_t>(std::time(nullptr));
     const int r = ml_pet_feed(&m_pet, nowSec);
+    bootTrace("feed r=%d bank=%u", r, static_cast<unsigned>(m_pet.stars_bank));
     if (r < 0) {
         showToast("星星不够，答对题目就能攒星星", 1.8f);
         if (m_onSfx) m_onSfx(false);
@@ -373,6 +374,8 @@ void MathLockOverlay::switchPet(int delta) {
     if (!m_featPet) return;
     const int prev = currentPetSpecies();
     const int next = ml_pet_select(&m_pet, delta);
+    bootTrace("pet select prev=%d next=%d delta=%d cnt=%u", prev, next, delta,
+              static_cast<unsigned>(m_pet.unlocked_count));
     if (next < 0 || next == prev) return;
     savePet();
     char msg[64];
@@ -495,6 +498,7 @@ void MathLockOverlay::submitAnswer(int32_t value) {
     const uint32_t totalBefore = m_rt.total_stars;
     int unlocked = 0;
     const int res = ml_answer_submit_bank(&m_rt, &m_cfg, value, now, &unlocked, kBankDir);
+    bootTrace("submit value=%d res=%d unlocked=%d", static_cast<int>(value), res, unlocked);
     if (res < 0) return;
     std::snprintf(m_rt.last_prompt, sizeof(m_rt.last_prompt), "%s", m_q.prompt);
 
@@ -665,6 +669,31 @@ void MathLockOverlay::handlePadInput(nxui::Input& input, bool touchLive) {
 
 void MathLockOverlay::handleInput(nxui::Input& input) {
     if (!m_active) return;
+    {
+        using B = nxui::Button;
+        uint32_t m = 0;
+        if (input.isDown(B::A)) m |= 1u;
+        if (input.isDown(B::B)) m |= 2u;
+        if (input.isDown(B::X)) m |= 4u;
+        if (input.isDown(B::Y)) m |= 8u;
+        if (input.isDown(B::L)) m |= 16u;
+        if (input.isDown(B::R)) m |= 32u;
+        if (input.isDown(B::ZL)) m |= 64u;
+        if (input.isDown(B::ZR)) m |= 128u;
+        if (input.isDown(B::Plus)) m |= 256u;
+        if (input.isDown(B::Minus)) m |= 512u;
+        if (input.isDown(B::DUp)) m |= 1024u;
+        if (input.isDown(B::DDown)) m |= 2048u;
+        if (input.isDown(B::DLeft)) m |= 4096u;
+        if (input.isDown(B::DRight)) m |= 8192u;
+        if (input.touchDown()) m |= 16384u;
+        if (m) {
+            bootTrace("in m=0x%04x ph=%d ch=%d pad=%d wr=%d st=%d tx=%.0f ty=%.0f", m,
+                      static_cast<int>(m_phase), m_choiceFocus, m_padFocus,
+                      m_waitRelease ? 1 : 0, m_suppressOpenTouch ? 1 : 0,
+                      input.touchX(), input.touchY());
+        }
+    }
 
     // Drop the button that opened us (swipe tap / A) until released.
     if (m_waitRelease) {
@@ -741,12 +770,14 @@ void MathLockOverlay::handleInput(nxui::Input& input) {
             }
             return;
         }
-        if (navPressed(input, B::DUp, B::LStickU, B::RStickU) ||
-            navPressed(input, B::DLeft, B::LStickL, B::RStickL))
-            m_choiceFocus = (m_choiceFocus + 3) % 4;
-        if (navPressed(input, B::DDown, B::LStickD, B::RStickD) ||
+        // 2x2 grid: Left/Right swaps the column, Up/Down swaps the row
+        // (the old linear "+1/-1" made Down from A land on B, right of it).
+        if (navPressed(input, B::DLeft, B::LStickL, B::RStickL) ||
             navPressed(input, B::DRight, B::LStickR, B::RStickR))
-            m_choiceFocus = (m_choiceFocus + 1) % 4;
+            m_choiceFocus ^= 1;
+        if (navPressed(input, B::DUp, B::LStickU, B::RStickU) ||
+            navPressed(input, B::DDown, B::LStickD, B::RStickD))
+            m_choiceFocus ^= 2;
         if (input.isDown(B::A)) submitAnswer(m_choiceFocus + 1);
         return;
     }

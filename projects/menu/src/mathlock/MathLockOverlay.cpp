@@ -328,6 +328,16 @@ bool MathLockOverlay::begin(bool resumeIntent, bool afterWake) {
     m_resume = resumeIntent;
     ml_review_init(&m_book);
     ml_review_load(&m_book, kReviewPath);
+    {
+        // Legacy review entries have no answer type/options; recover them from
+        // the bank so choice mistakes never come back with the number pad.
+        const int rvFixed = ml_review_resolve_bank(&m_book, kBankDir);
+        if (rvFixed > 0) {
+            ml_review_save(&m_book, kReviewPath);
+            bootTrace("review resolved from bank=%d total=%u", rvFixed,
+                      static_cast<unsigned>(m_book.count));
+        }
+    }
     m_rt = MlRuntime{};
     ml_runtime_reset(&m_rt, &m_cfg, nowNs());
     bootTrace("review+runtime ready");

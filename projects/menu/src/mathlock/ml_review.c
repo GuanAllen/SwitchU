@@ -38,7 +38,9 @@ int ml_review_load(MlReviewBook *b, const char *path) {
             b->cursor = (uint8_t)strtoul(val, NULL, 10);
             continue;
         }
-        if (key[0] < '1' || key[0] > '9' || key[1] != '\0') continue;
+        char *keyEnd = NULL;
+        unsigned long kn = strtoul(key, &keyEnd, 10);
+        if (keyEnd == key || *keyEnd != '\0' || kn < 1 || kn > ML_REVIEW_MAX) continue;
         char *fields[9];
         int nf = 0;
         char *p = val;
@@ -65,13 +67,84 @@ int ml_review_load(MlReviewBook *b, const char *path) {
                 const char *opt = (5 + i < nf) ? fields[5 + i] : "";
                 snprintf(it->options[i], sizeof(it->options[i]), "%s", opt);
             }
+            /* Choice type without choice text cannot be drawn: let the bank
+             * resolver recover it instead of silently turning it into a pad. */
             if (it->answer_type == ML_ANSWER_CHOICE && !it->options[0][0])
-                it->answer_type = ML_ANSWER_NUMBER;
+                it->answer_type = ML_REVIEW_UNKNOWN;
+        } else {
+            /* Legacy 3-field entry: shape is unknown until resolved. Old builds
+             * stored choice answers here too, so defaulting to numeric made a
+             * choice question pop up the number pad. */
+            it->answer_type = ML_REVIEW_UNKNOWN;
         }
     }
     fclose(f);
     if (b->cursor >= b->count) b->cursor = 0;
     return 0;
+}
+
+/* Legacy entries only carry prompt|answer|count. Look each unknown prompt up
+ * in the offline bank (questions.txt: prompt|type|answer|opt1|opt2|opt3|opt4)
+ * so a choice question is restored with its real type and options instead of
+ * being served as a numeric-pad question. Anything still unmatched is a
+ * generated math question, which has always been numeric. Returns how many
+ * entries were recovered from the bank. */
+int ml_review_resolve_bank(MlReviewBook *b, const char *bank_dir) {
+    if (!b || !bank_dir || !bank_dir[0]) return 0;
+    int unknown = 0;
+    for (uint8_t i = 0; i < b->count; i++)
+        if (b->items[i].answer_type == ML_REVIEW_UNKNOWN) unknown++;
+    int resolved = 0;
+    if (unknown > 0) {
+        char path[ML_PATH_MAX];
+        int n = snprintf(path, sizeof(path), "%squestions.txt", bank_dir);
+        if (n > 0 && (size_t)n < sizeof(path)) {
+            FILE *f = fopen(path, "r");
+            if (f) {
+                char line[2048];
+                while (unknown > 0 && fgets(line, sizeof(line), f)) {
+                    trim(line);
+                    if (!line[0]) continue;
+                    char *fields[7];
+                    int nf = 0;
+                    char *p = line;
+                    fields[nf++] = p;
+                    while (nf < 7) {
+                        char *bar = strchr(p, '|');
+                        if (!bar) break;
+                        *bar = '\0';
+                        p = bar + 1;
+                        fields[nf++] = p;
+                    }
+                    if (nf < 3 || !fields[0][0]) continue;
+                    for (uint8_t i = 0; i < b->count; i++) {
+                        MlReviewItem *it = &b->items[i];
+                        if (it->answer_type != ML_REVIEW_UNKNOWN) continue;
+                        if (strcmp(it->prompt, fields[0]) != 0) continue;
+                        const uint8_t ty = (fields[1][0] == 'n') ? ML_ANSWER_NUMBER
+                                                                 : ML_ANSWER_CHOICE;
+                        if (ty == ML_ANSWER_CHOICE && (nf < 7 || !fields[3][0])) continue;
+                        it->answer = (int32_t)strtol(fields[2], NULL, 10);
+                        it->answer_type = ty;
+                        if (ty == ML_ANSWER_CHOICE) {
+                            for (int k = 0; k < 4; k++)
+                                snprintf(it->options[k], sizeof(it->options[k]), "%s",
+                                         fields[3 + k]);
+                        }
+                        unknown--;
+                        resolved++;
+                        break;
+                    }
+                }
+                fclose(f);
+            }
+        }
+    }
+    /* Still unknown: generated math questions from an older build. */
+    for (uint8_t i = 0; i < b->count; i++)
+        if (b->items[i].answer_type == ML_REVIEW_UNKNOWN)
+            b->items[i].answer_type = ML_ANSWER_NUMBER;
+    return resolved;
 }
 
 static void write_book(FILE *f, const MlReviewBook *b) {
@@ -151,10 +224,21 @@ int ml_review_master(MlReviewBook *b, const MlQuestion *q) {
 
 uint8_t ml_review_take(MlReviewBook *b, uint8_t max_items, MlQuestion *out, uint8_t grade) {
     if (!b || !out || b->count == 0) return 0;
-    uint8_t n = max_items < b->count ? max_items : b->count;
-    for (uint8_t i = 0; i < n; i++) {
-        uint8_t idx = (uint8_t)((b->cursor + i) % b->count);
+    /* Never serve an item whose shape is still unknown or a choice item with
+     * no option text: that would put the number pad on a choice question. */
+    uint8_t idxs[ML_REVIEW_MAX];
+    uint8_t valid = 0;
+    for (uint8_t k = 0; k < b->count; k++) {
+        uint8_t idx = (uint8_t)((b->cursor + k) % b->count);
         const MlReviewItem *it = &b->items[idx];
+        if (it->answer_type == ML_REVIEW_UNKNOWN) continue;
+        if (it->answer_type == ML_ANSWER_CHOICE && !it->options[0][0]) continue;
+        idxs[valid++] = idx;
+    }
+    if (valid == 0) return 0;
+    uint8_t n = max_items < valid ? max_items : valid;
+    for (uint8_t i = 0; i < n; i++) {
+        const MlReviewItem *it = &b->items[idxs[i]];
         memset(&out[i], 0, sizeof(out[i]));
         snprintf(out[i].prompt, sizeof(out[i].prompt), "%s", it->prompt);
         out[i].answer = it->answer;
@@ -165,6 +249,6 @@ uint8_t ml_review_take(MlReviewBook *b, uint8_t max_items, MlQuestion *out, uint
         for (int k = 0; k < 4; k++)
             snprintf(out[i].options[k], sizeof(out[i].options[k]), "%s", it->options[k]);
     }
-    b->cursor = (uint8_t)((b->cursor + n) % b->count);
+    b->cursor = (uint8_t)((idxs[n - 1] + 1) % b->count);
     return n;
 }

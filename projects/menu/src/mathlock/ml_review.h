@@ -9,6 +9,10 @@
 
 #define ML_REVIEW_MAX      32
 #define ML_REVIEW_PER_ROUND 3
+/* Placeholder for legacy 3-field entries (prompt|answer|count) whose answer
+ * type/options were never stored. Resolved against the question bank at load
+ * time; never served to the UI in this state. */
+#define ML_REVIEW_UNKNOWN  0xFF
 
 typedef struct {
     char    prompt[ML_PROMPT_MAX];
@@ -28,6 +32,9 @@ typedef struct {
 void    ml_review_init(MlReviewBook *b);
 int     ml_review_load(MlReviewBook *b, const char *path);
 int     ml_review_save(const MlReviewBook *b, const char *path);
+/* Fill in type/options/answer for legacy entries by matching their prompt
+ * against <bank_dir>questions.txt. Returns the number of entries recovered. */
+int     ml_review_resolve_bank(MlReviewBook *b, const char *bank_dir);
 /* Record a missed question. Returns 1 if newly added, 0 if count bumped, -1 if full. */
 int     ml_review_add(MlReviewBook *b, const MlQuestion *q);
 /* Remove a mastered question. Returns 1 if removed, 0 if not found. */

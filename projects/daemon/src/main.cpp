@@ -2047,53 +2047,70 @@ static std::atomic<uint8_t> g_powerButtonAction{0};
 
 // Sleep must behave like stock HOS: no foreground stealing, no Lock-screen
 // handoff animation, no multi-second timer racing the menu's frame stop.
-// Horizon has already committed to sleep when we get here; we only give the
-// menu (if alive) a brief deterministic window to stop presenting and pause
-// LAN sync I/O, then drive the single StartSleepSequence call from the daemon.
-// Keeping that call in one place also covers sleep while a game is running and
-// the menu applet is not active.
+// Restored verbatim from upstream PoloNX/SwitchU. The 1.5s handoff / AE pump
+// and pre-sleep LockScreen are the upstream-tested sleep/wake path; our custom
+// 200ms variant hung on the first sleep even with the LAN sync thread disabled.
 static void startSleepSequence(const char* source) {
     switchu::FileLog::logCommit(
-        "[power] sleep requested source=%s menuActive=%d pending=%d mode=%u lock=%d",
+        "[power] sleep requested source=%s menuActive=%d pending=%d mode=%u",
         source, daemon::menu_la::isActive() ? 1 : 0,
         g_pendingHomeMenuLaunch ? 1 : 0,
-        static_cast<unsigned>(g_pendingHomeMenuMode),
-        g_lockScreenEnabled.load() ? 1 : 0);
+        static_cast<unsigned>(g_pendingHomeMenuMode));
     // Preserve the final state even if the sleep ends in a forced power loss.
     switchu::commitSdCard("sleep");
-
-    // A deferred HOME foreground handoff must not survive sleep.
-    if (g_pendingHomeMenuLaunch) {
-        switchu::FileLog::log("[power] clearing pending HOME handoff: sleep");
-        g_pendingHomeMenuLaunch = false;
-        g_pendingHomeMenuSource = nullptr;
-        g_pendingHomeMenuStartedAt = 0;
-        g_pendingHomeMenuMode = smi::MenuStartMode::MainMenu;
-        g_pendingHomeMenuLockWake = 0;
-    }
-    if (daemon::menu_la::isActive()) {
+    // With Lock view on, the menu holds ~1.2s so the panel retains Lock for
+    // wake. Without it, a short beat is enough to pause audio / stop presents.
+    // Pump AE during the handoff so a pre-sleep LockScreen launch can land
+    // ChangeIntoForeground (a blind svcSleepThread would miss it).
+    const u64 handoffNs = g_lockScreenEnabled.load() ? 1'500'000'000ULL : 50'000'000ULL;
+    const u64 deadline = armGetSystemTick() + armNsToTicks(handoffNs);
+    bool sleepNotified = false;
+    auto notifySleepIfMenuUp = [&]() {
+        if (sleepNotified || !daemon::menu_la::isActive())
+            return;
         pushNotification(smi::MenuMessage::SleepSequence);
+        sleepNotified = true;
         switchu::FileLog::log("[power] SleepSequence pushed (menu active)");
+    };
+    notifySleepIfMenuUp();
+    while (armGetSystemTick() < deadline) {
+        handleGeneralChannel();
+        u32 msg = 0;
+        while (R_SUCCEEDED(appletGetMessage(&msg))) {
+            if (msg == AppletMessage_OperationModeChanged
+                || msg == AppletMessage_PerformanceModeChanged
+                || msg == AppletMessage_FocusStateChanged) {
+                appletProcessMessage(msg);
+            }
+            if (msg == 1) {
+                switchu::FileLog::log("[ae] handoff ChangeIntoForeground");
+                launchPendingHomeMenu();
+                notifySleepIfMenuUp();
+            } else if (msg == 22 || msg == 29 || msg == 32) {
+                switchu::FileLog::log("[ae] handoff: ignore nested sleep msg=%u", msg);
+            } else if (msg == 26) {
+                switchu::FileLog::log("[ae] handoff: ignore wake msg during sleep prep");
+            }
+            // Other AE messages wait until after sleep — avoid re-entering sleep.
+        }
+        if (g_pendingHomeMenuLaunch
+            && armTicksToNs(armGetSystemTick() - g_pendingHomeMenuStartedAt)
+                >= kHomeForegroundHandoffDeadlineNs) {
+            expirePendingHomeHandoff(source);
+            notifySleepIfMenuUp();
+        }
+        notifySleepIfMenuUp();
+        svcSleepThread(5'000'000ULL);
     }
-
-    // Short, fixed window for the menu's next frame to stop presenting before
-    // the system suspends display/GPU. No AE pumping and no 1.5s hold: those
-    // raced the menu's presents and crashed the system hid service
-    // (nn.hidbus.SchedulerTaskThread, Instruction Abort PC=0 -> black screen).
-    for (int i = 0; i < 20; ++i)
-        svcSleepThread(10'000'000ULL); // 200 ms
-
+    if (!sleepNotified)
+        pushNotification(smi::MenuMessage::SleepSequence);
     Result rc = appletStartSleepSequence(true);
     switchu::FileLog::log("[power] appletStartSleepSequence rc=0x%X (source=%s)", rc, source);
 }
 
 static void startPowerSequence(const char* source, smi::SystemMessage action) {
     cancelViewPolling(source);
-    // Sleep does not need to steal foreground from a running game; doing so
-    // during a system-initiated sleep causes an extra applet transition right
-    // before the console suspends. Shutdown/reboot still need the handoff.
-    if (action != smi::SystemMessage::EnterSleep)
-        takeForegroundFromRunningApp(source);
+    takeForegroundFromRunningApp(source);
 
     // Sleep keeps the filesystem mounted and the daemon alive. Stopping its
     // workers here would leave notifications and metadata caching disabled
@@ -2445,8 +2462,6 @@ static void handleAppletMessages() {
         case 29:
         case 32:
         switchu::FileLog::log("[ae] -> Sleep (msg=%u)", msg);
-        // Keep the system's own sleep/wake path intact: no foreground steal,
-        // no pre-sleep LockScreen launch, no custom handoff animation.
         if (g_pendingHomeMenuLaunch) {
             // A HOME still waiting for the foreground must not survive sleep:
             // after wake the app resumes and a fresh HOME press starts over.
@@ -2459,10 +2474,33 @@ static void handleAppletMessages() {
         }
         // Record granted time left before sleeping (MathLock ledger only).
         publishBudgetLeft();
+        // With Lock on, steal FG from the game *before* sleep so the wake
+        // framebuffer isn't the game (avoids the flash→leave-splash→Lock path).
+        if (g_lockScreenEnabled.load() && daemon::app::isRunning()
+                && !daemon::menu_la::isActive()) {
+            switchu::FileLog::log(
+                "[ae] pre-sleep Lock: take FG + open LockScreen before sleep");
+            if (daemon::app::hasForeground()) {
+                takeForegroundFromRunningApp("pre-sleep-lock");
+            } else {
+                daemon::app::onHomeSuspend();
+                appletRequestToGetForeground();
+            }
+            g_pendingHomeMenuLaunch = true;
+            g_pendingHomeMenuSource = "pre-sleep-lock";
+            g_pendingHomeMenuStartedAt = armGetSystemTick();
+            g_pendingHomeMenuMode = smi::MenuStartMode::LockScreen;
+            g_pendingHomeMenuLockWake = 1;
+            armCatalogHold(kCatalogHoldAfterHomeNs);
+            startSleepSequence("applet-sleep-lock");
+            break;
+        }
         // The application keeps its IApplicationAccessor across system sleep,
         // but must reacquire the foreground after wake. Keep our session state
         // in sync so the Wakeup path is allowed to call app::resume().
         daemon::app::onHomeSuspend();
+        // Horizon has already committed to sleep on these messages — we cannot
+        // remap Power to Lock-only. Handoff Lock when enabled, then sleep.
         startSleepSequence("applet-sleep");
         break;
 
@@ -2471,9 +2509,30 @@ static void handleAppletMessages() {
         g_batteryRefreshPending.store(true);
         // Don't bill the sleep gap to any granted play budget.
         g_lastBudgetPollTick = armGetSystemTick();
-        // Stock wake behaviour: resume the suspended game, or ask for
-        // foreground so the menu/HOME can come up. Never steal foreground to
-        // force our Lock screen on wake — that interferes with normal wake.
+        // True lock: with Lock Screen on (or PlayGuard parental lockout), never
+        // drop straight into a suspended game. Open LockScreen; resume after unlock.
+        if ((g_lockScreenEnabled.load() || g_parentalLockActive.load())
+                && daemon::app::isRunning()
+                && !daemon::menu_la::isActive()) {
+            switchu::FileLog::log(
+                "[ae] wake: Lock/parental — defer game resume, open LockScreen");
+            if (daemon::app::hasForeground()) {
+                if (!takeForegroundFromRunningApp("wake-lock")) {
+                    switchu::FileLog::log("[ae] wake-lock: RequestToGetForeground failed");
+                    appletRequestToGetForeground();
+                }
+            } else {
+                appletRequestToGetForeground();
+            }
+            g_pendingHomeMenuLaunch = true;
+            g_pendingHomeMenuSource = "wake-lock";
+            g_pendingHomeMenuStartedAt = armGetSystemTick();
+            g_pendingHomeMenuMode = smi::MenuStartMode::LockScreen;
+            g_pendingHomeMenuLockWake = 1;
+            armCatalogHold(kCatalogHoldAfterHomeNs);
+            switchu::FileLog::log("[ae] wake-lock waiting for ChangeIntoForeground");
+            break;
+        }
         if (daemon::app::isRunning() && !daemon::menu_la::isActive()) {
             Result rc = daemon::app::resume();
             if (R_FAILED(rc)) {

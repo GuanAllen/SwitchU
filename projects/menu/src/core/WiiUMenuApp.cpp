@@ -11312,8 +11312,6 @@ void WiiUMenuApp::onUpdate(float dt) {
             // so power→sleep can show the chosen transition before frames stop.
             if (m_lockAuthOverlay && m_lockAuthOverlay->isActive())
                 m_lockAuthOverlay->update(dt);
-            if (m_mathLockOverlay && m_mathLockOverlay->isActive())
-                m_mathLockOverlay->update(dt);
             if (m_lockScreen && m_lockScreen->isActive())
                 m_lockScreen->update(dt);
             nxui::AnimationManager::instance().update(dt);
@@ -11357,11 +11355,23 @@ void WiiUMenuApp::enterSystemSleep() {
         m_audio.pause();
     }
 
-    // Stop presenting immediately. A loop that keeps submitting frames never
-    // lets the console settle into its low-power sleep state. Do not drive the
-    // sleep sequence here (the daemon owns the single appletStartSleepSequence
-    // call) and do not force the Lock view across sleep/wake: normal HOS sleep
-    // and wake must work regardless of our lock/quiz feature.
+    // Restored upstream sleep handoff: Lock view becomes the last surface so
+    // wake retains it (native wake time still varies). Daemon waits ~1.5s when
+    // lock is enabled — hold long enough for the enter transition (Dissolve
+    // ~1.2s) to finish before presents stop.
+    if (m_config.lockScreenEnabled) {
+        enterLockView(false);
+        if (m_lockViewActive) {
+            if (m_lockScreen)
+                m_lockScreen->refreshNow();
+            m_sleepHoldSec = 1.40f;
+            DebugLog::log("[lock] sleep: holding Lock view for enter transition (1.4s)");
+            return;
+        }
+    }
+
+    // Stop presenting. A loop that keeps submitting frames never lets the
+    // console settle into its low-power sleep state.
     app().setSleeping(true);
     DebugLog::log("[power] sleep: presents stopped");
 }
@@ -11375,8 +11385,10 @@ void WiiUMenuApp::leaveSystemSleep() {
     app().setSleeping(false);
     switchu::mathlock::syncSetAsleep(false);
 
-    // Stock wake: resume whatever was on screen instead of forcing Lock.
-    sampleConsoleBatteryNow();
+    if (m_config.lockScreenEnabled)
+        enterLockView(true);
+    else
+        sampleConsoleBatteryNow();
     DebugLog::log("[power] wake: lockView=%d", m_lockViewActive ? 1 : 0);
 
     // The vi layer/swapchain goes stale across sleep: PresentQueue::acquireImage

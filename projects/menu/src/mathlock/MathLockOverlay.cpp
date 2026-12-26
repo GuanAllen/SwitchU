@@ -222,9 +222,6 @@ bool MathLockOverlay::begin(bool resumeIntent) {
 /* ---------------- Pet companion / ledger session ---------------- */
 
 void MathLockOverlay::initRoundSession() {
-    // Background NAS sync (heartbeat + ledger + downlink + menu OTA). Idempotent.
-    syncEnsureStarted();
-
     const uint32_t nowSec = static_cast<uint32_t>(std::time(nullptr));
     bool hadPetFile = false;
     if (FILE* pf = std::fopen(kPetPath, "rb")) {
@@ -392,6 +389,10 @@ void MathLockOverlay::finish(bool ok) {
     if (!ok) return;
     const bool resume = m_resume;
     DebugLog::log("[mathlock] gate passed resume=%d", resume ? 1 : 0);
+    // Background NAS sync (heartbeat + ledger + downlink + menu OTA) starts
+    // only once the gate is passed, so the lock screen itself never depends
+    // on the network thread.
+    syncEnsureStarted();
     if (m_onSfx) m_onSfx(true);
     auto cb = m_onDone;
     if (cb) cb(resume);
@@ -694,6 +695,7 @@ void MathLockOverlay::update(float dt) {
     if (!m_active) return;
     m_phaseTimer += dt;
     m_petAnim += dt;
+    if (m_petAnim > 3600.f) m_petAnim = std::fmod(m_petAnim, 3600.f);
     if (m_feedPulse > 0.f) m_feedPulse = std::max(0.f, m_feedPulse - dt * 2.2f);
     if (m_shake > 0.f) m_shake = std::max(0.f, m_shake - dt * 4.f);
     if (m_toastLeft > 0.f) m_toastLeft = std::max(0.f, m_toastLeft - dt);
@@ -761,6 +763,9 @@ void MathLockOverlay::ensurePetTexture(nxui::Renderer& ren) {
         m_petTexSpecies = species;
         m_petTexFailed = false;
     } else {
+        // Remember the failure for this species too, otherwise every frame
+        // retries the upload (stalls the frame + spams the log).
+        m_petTexSpecies = species;
         m_petTexFailed = true;
         DebugLog::log("[mathlock] pet texture load failed species=%d", species);
     }

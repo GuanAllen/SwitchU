@@ -749,24 +749,18 @@ int uploadLogIfChanged(uint32_t tick) {
 
 /* ---------------- worker thread ---------------- */
 
+// Same init path the Theme Shop already uses inside this applet
+// (nifm user service + socketInitializeDefault). Kept idempotent so the
+// 15 s retry loop cannot trip over "already initialized" results.
 bool initNet() {
-    Result nrc = nifmInitialize(NifmServiceType_User);
-    if (R_FAILED(nrc)) nrc = nifmInitialize(NifmServiceType_System);
-    g.nifm_ok = R_SUCCEEDED(nrc);
-    static SocketInitConfig cfg;
-    cfg = SocketInitConfig{};
-    cfg.tcp_tx_buf_size = 0x8000;
-    cfg.tcp_rx_buf_size = 0x8000;
-    cfg.tcp_tx_buf_max_size = 0x8000;
-    cfg.tcp_rx_buf_max_size = 0x8000;
-    cfg.udp_tx_buf_size = 0x1000;
-    cfg.udp_rx_buf_size = 0x2000;
-    cfg.sb_efficiency = 1;
-    cfg.num_bsd_sessions = 2;
-    cfg.bsd_service_type = BsdServiceType_User;
-    Result src = socketInitialize(&cfg);
+    if (!g.nifm_ok) {
+        Result nrc = nifmInitialize(NifmServiceType_User);
+        g.nifm_ok = R_SUCCEEDED(nrc);
+        g.init_nrc = nrc;
+    }
+    if (g.sock_ok) return true;
+    Result src = socketInitializeDefault();
     g.sock_ok = R_SUCCEEDED(src);
-    g.init_nrc = nrc;
     g.init_src = src;
     return g.sock_ok;
 }
@@ -858,15 +852,37 @@ void workerMain() {
 
 } // namespace
 
+namespace {
+Thread g_workerThread{};
+alignas(16) u8 g_workerStack[0x20000]; // 128 KiB static stack (no heap / pthread alloc)
+
+void workerEntry(void*) {
+    try {
+        workerMain();
+    } catch (...) {
+        syncLog("worker terminated by exception");
+    }
+}
+} // namespace
+
 void syncEnsureStarted() {
     if (g_started) return;
     g_started = true;
-    try {
-        std::thread t(workerMain);
-        t.detach();
-    } catch (...) {
+    // libnx threadCreate instead of std::thread: no heap allocation for the
+    // stack, no exception path, and a failure is reported without touching
+    // the rest of the menu.
+    Result rc = threadCreate(&g_workerThread, workerEntry, nullptr, g_workerStack,
+                             sizeof(g_workerStack), 0x2C, -2);
+    if (R_FAILED(rc)) {
         g_started = false;
-        syncLog("failed to start sync thread");
+        syncLog("threadCreate failed rc=0x%08x", static_cast<unsigned>(rc));
+        return;
+    }
+    rc = threadStart(&g_workerThread);
+    if (R_FAILED(rc)) {
+        threadClose(&g_workerThread);
+        g_started = false;
+        syncLog("threadStart failed rc=0x%08x", static_cast<unsigned>(rc));
     }
 }
 

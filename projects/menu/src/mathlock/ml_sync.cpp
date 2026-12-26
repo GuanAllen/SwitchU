@@ -23,6 +23,7 @@
 #include <sys/select.h>
 #include <sys/socket.h>
 #include <sys/time.h>
+#include <atomic>
 #include <thread>
 #include <unistd.h>
 
@@ -223,6 +224,10 @@ void saveState() {
 /* ---------------- tiny HTTP client on bsd sockets ---------------- */
 
 bool initNet(); // defined with the worker below
+
+// Set by the menu UI thread when the console enters/leaves system sleep.
+// While set, the worker performs no socket/nifm I/O (see syncSetAsleep).
+std::atomic<bool> g_systemAsleep{false};
 
 int tcpOpen() {
     if (!g.sock_ok) return -1;
@@ -914,6 +919,9 @@ void workerMain() {
     bool tokenWarned = false;
 
     for (;;) {
+        // No socket/nifm I/O while the console is asleep: network work in
+        // flight across the sleep boundary has hung wake on hardware.
+        if (!g_systemAsleep.load()) {
         if (!g.sock_ok) {
             if (tick == 0 || tick >= nextNetRetry) {
                 if (initNet()) {
@@ -970,6 +978,7 @@ void workerMain() {
                 uploadLogIfChanged(tick);
             }
         }
+        } // !g_systemAsleep
         for (int i = 0; i < 10; ++i) svcSleepThread(100000000ULL);
         ++tick;
     }
@@ -1010,6 +1019,12 @@ bool syncFeatureEnabled() {
     ++p;
     while (*p == ' ' || *p == '\t') ++p;
     return !(*p == '0' || *p == 'f' || *p == 'F' || *p == 'n' || *p == 'N');
+}
+
+void syncSetAsleep(bool asleep) {
+    // Called from the menu UI thread on the sleep/wake edge. No logging here:
+    // syncLog is the worker's file writer and the sleep path must stay light.
+    g_systemAsleep.store(asleep);
 }
 
 void syncEnsureStarted() {

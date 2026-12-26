@@ -11340,6 +11340,9 @@ void WiiUMenuApp::enterSystemSleep() {
     m_systemAsleep = true;
     DebugLog::log("[power] console sleeping: frames stopped, music paused");
 
+    // Halt LAN sync network I/O for the whole sleep (see ml_sync g_systemAsleep).
+    switchu::mathlock::syncSetAsleep(true);
+
     // Theme Shop preview workers (especially Icons HSL scrubbing) must not keep
     // decoding/uploading across sleep — overnight wake hung after swapchain
     // recreate with Icons detail still open and hundreds of in-flight primes.
@@ -11380,6 +11383,7 @@ void WiiUMenuApp::leaveSystemSleep() {
     m_afterWake = true;
     m_sleepHoldSec = 0.f;
     app().setSleeping(false);
+    switchu::mathlock::syncSetAsleep(false);
 
     if (m_config.lockScreenEnabled)
         enterLockView(true);

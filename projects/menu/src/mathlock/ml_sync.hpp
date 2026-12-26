@@ -13,4 +13,10 @@ namespace switchu::mathlock {
 /// reads the result files (config.ini, questions.*, ota_note.txt).
 void syncEnsureStarted();
 
+/// Tell the sync worker the console is entering/leaving system sleep. While
+/// asleep the worker does no socket/nifm I/O: in-flight network work across
+/// the sleep boundary has caused wake hangs on hardware. Called from the menu
+/// UI thread's sleep/wake handlers.
+void syncSetAsleep(bool asleep);
+
 } // namespace switchu::mathlock

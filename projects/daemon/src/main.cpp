@@ -2099,7 +2099,21 @@ static void startSleepSequence(const char* source) {
     }
     if (!sleepNotified)
         pushNotification(smi::MenuMessage::SleepSequence);
-    appletStartSleepSequence(true);
+    // AppletMessage_Sleep (22/29/32) means Horizon has already committed to
+    // the sleep transition. Calling StartSleepSequence again from the applet
+    // duplicates the transition and can crash the system hid service
+    // (nn.hidbus.SchedulerTaskThread, Instruction Abort PC=0 -> black screen
+    // that never wakes). Only drive the sleep sequence ourselves when the
+    // request came from our own power-button/settings path.
+    const bool systemAlreadySleeping =
+        std::strcmp(source, "applet-sleep") == 0 ||
+        std::strcmp(source, "applet-sleep-lock") == 0;
+    if (systemAlreadySleeping) {
+        switchu::FileLog::log("[power] skip appletStartSleepSequence (system already committed: %s)", source);
+    } else {
+        Result rc = appletStartSleepSequence(true);
+        switchu::FileLog::log("[power] appletStartSleepSequence rc=0x%X (source=%s)", rc, source);
+    }
 }
 
 static void startPowerSequence(const char* source, smi::SystemMessage action) {

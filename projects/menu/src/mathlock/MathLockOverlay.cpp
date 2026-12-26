@@ -213,6 +213,10 @@ void MathLockOverlay::loadFeatures() {
 }
 
 bool MathLockOverlay::begin(bool resumeIntent) {
+    // Already on screen: never restart the round (would reset the question,
+    // focus and pending input). The gate can be re-entered whenever the Lock
+    // screen underneath fires its own unlock action.
+    if (m_active) return true;
     loadFeatures();
     m_traceFirstRender = false;
     bootTrace("begin enter resume=%d pet=%d sync=%d", resumeIntent ? 1 : 0,

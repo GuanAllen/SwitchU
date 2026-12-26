@@ -133,6 +133,20 @@ int ml_pet_save(const MlPet *p, const char *ini_path) {
             (unsigned)p->total_feeds, (unsigned)p->unlocked_count,
             (unsigned)p->selected, (unsigned)p->hunger, (unsigned)p->happiness);
     if (fclose(f) != 0) { remove(tmp); return -1; }
-    if (rename(tmp, ini_path) != 0) { remove(tmp); return -1; }
+    // sdmc (Nintendo FS) refuses rename() onto an existing entry, so drop the
+    // old file first. If the rename still fails, fall back to a direct write
+    // so a save is never silently lost (stars bank / pet selection).
+    remove(ini_path);
+    if (rename(tmp, ini_path) == 0) return 0;
+    remove(tmp);
+    f = fopen(ini_path, "w");
+    if (!f) return -1;
+    fprintf(f, "[pocket]\nstars=%u\nlast_feed_ts=%u\n\n"
+               "[collection]\ntotal_feeds=%u\nunlocked_count=%u\nselected=%u\n\n"
+               "[stats]\nhunger=%u\nhappiness=%u\n",
+            (unsigned)p->stars_bank, (unsigned)p->last_feed_ts,
+            (unsigned)p->total_feeds, (unsigned)p->unlocked_count,
+            (unsigned)p->selected, (unsigned)p->hunger, (unsigned)p->happiness);
+    if (fclose(f) != 0) return -1;
     return 0;
 }

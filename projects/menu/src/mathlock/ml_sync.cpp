@@ -854,7 +854,9 @@ void workerMain() {
 
 namespace {
 Thread g_workerThread{};
-alignas(16) u8 g_workerStack[0x20000]; // 128 KiB static stack (no heap / pthread alloc)
+// libnx threadCreate() validates that a caller-provided stack is 0x1000-aligned
+// (otherwise LibnxError_BadInput -> 0x1759) and that its size is page-aligned.
+alignas(0x1000) u8 g_workerStack[0x20000]; // 128 KiB static stack (no heap / pthread alloc)
 
 void workerEntry(void*) {
     try {

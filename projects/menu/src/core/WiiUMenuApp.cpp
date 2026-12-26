@@ -10863,6 +10863,9 @@ void WiiUMenuApp::buildGrid() {
     });
     m_mathLockOverlay->setOnDone([this](bool resume) {
         using PA = switchu::lockauth::LockAuthOverlay::PendingAction;
+        // Quiz finished: give the Lock screen its focusability back so the
+        // normal unlock animation can hand focus to HOME.
+        if (m_lockScreen) m_lockScreen->setFocusable(true);
         handleLockAuthDone(resume ? PA::UnlockResume : PA::UnlockHome);
     });
 
@@ -11576,8 +11579,22 @@ bool WiiUMenuApp::beginLockAuthOverlayOrPassword(switchu::lockauth::Mode mode,
 bool WiiUMenuApp::beginMathLockGate(bool resumeIntent) {
     if (!m_mathLockOverlay)
         return false;
+    // The Lock screen underneath keeps its default unlock actions (any pad
+    // button / tap = unlock), so every such input re-enters this gate. While
+    // the quiz is already up this MUST be a no-op: calling begin() again would
+    // reset the round and swallow input. Also stop the Lock screen from being a
+    // spatial-navigation candidate: D-pad navigation on the quiz otherwise
+    // jumps focus onto the Lock screen and the next button press triggers its
+    // unlock action instead of reaching the quiz.
+    if (m_mathLockOverlay->isActive()) {
+        if (m_lockScreen) m_lockScreen->setFocusable(false);
+        if (focusManager().current() != m_mathLockOverlay.get())
+            focusManager().setFocus(m_mathLockOverlay.get());
+        return true;
+    }
     if (!m_mathLockOverlay->begin(resumeIntent))
         return false;
+    if (m_lockScreen) m_lockScreen->setFocusable(false);
     m_lockAuthFlow = LockAuthFlow::Unlock;
     m_lockAuthResumeIntent = resumeIntent;
     DebugLog::log("[mathlock] gate opened resume=%d", resumeIntent ? 1 : 0);
@@ -13931,6 +13948,13 @@ void WiiUMenuApp::onUpdateAwake(float dt) {
         finalizeRefresh();
     }
 #endif
+
+    // Math quiz owns the input stack while active: keep focus pinned on it so
+    // no navigation or focus-restore path can hand it back to the Lock screen
+    // (whose unlock actions would then fire on every button press).
+    if (m_mathLockOverlay && m_mathLockOverlay->isActive() &&
+        focusManager().current() != m_mathLockOverlay.get())
+        focusManager().setFocus(m_mathLockOverlay.get());
 
     bool debugTouchBlocked = false;
 #ifdef SWITCHU_DEBUG_UI

@@ -18,7 +18,9 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <fcntl.h>
 #include <netinet/in.h>
+#include <sys/select.h>
 #include <sys/socket.h>
 #include <sys/time.h>
 #include <thread>
@@ -242,7 +244,39 @@ int tcpOpen() {
     setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
     setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
 
-    if (connect(fd, reinterpret_cast<sockaddr*>(&sa), sizeof(sa)) != 0) { close(fd); return -3; }
+    // Non-blocking connect with a short timeout. A blocking connect() on the
+    // Switch bsd stack ignores SO_SNDTIMEO and can hang for minutes when the
+    // SYN is silently dropped (wrong gateway / routed subnet), which used to
+    // freeze the whole sync worker right after "network services ready".
+    int flags = fcntl(fd, F_GETFL, 0);
+    if (flags >= 0) fcntl(fd, F_SETFL, flags | O_NONBLOCK);
+    int crc = connect(fd, reinterpret_cast<sockaddr*>(&sa), sizeof(sa));
+    if (crc != 0) {
+        int ce = errno;
+        if (ce != EINPROGRESS && ce != EWOULDBLOCK) {
+            close(fd);
+            return -(1000 + ce); // connect refused / unreachable immediately
+        }
+        fd_set wfds;
+        FD_ZERO(&wfds);
+        FD_SET(fd, &wfds);
+        timeval ctv{};
+        ctv.tv_sec = 5;
+        ctv.tv_usec = 0;
+        int sr = select(fd + 1, nullptr, &wfds, nullptr, &ctv);
+        if (sr <= 0) {
+            close(fd);
+            return -1000 - ETIMEDOUT; // no SYN-ACK within 5 s (route blocked)
+        }
+        int soerr = 0;
+        socklen_t elen = sizeof(soerr);
+        if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &soerr, &elen) != 0 || soerr != 0) {
+            if (soerr == 0) soerr = errno;
+            close(fd);
+            return -(1000 + soerr);
+        }
+    }
+    if (flags >= 0) fcntl(fd, F_SETFL, flags);
     return fd;
 }
 
@@ -765,6 +799,16 @@ bool initNet() {
     return g.sock_ok;
 }
 
+void logLocalNet() {
+    if (!g.nifm_ok) return;
+    u32 ip = 0, mask = 0, gw = 0, dns1 = 0, dns2 = 0;
+    if (R_SUCCEEDED(nifmGetCurrentIpConfigInfo(&ip, &mask, &gw, &dns1, &dns2)))
+        syncLog("local net ip=%u.%u.%u.%u gw=%u.%u.%u.%u mask=%u.%u.%u.%u",
+                ip & 0xff, (ip >> 8) & 0xff, (ip >> 16) & 0xff, (ip >> 24) & 0xff,
+                gw & 0xff, (gw >> 8) & 0xff, (gw >> 16) & 0xff, (gw >> 24) & 0xff,
+                mask & 0xff, (mask >> 8) & 0xff, (mask >> 16) & 0xff, (mask >> 24) & 0xff);
+}
+
 void workerMain() {
     // Let the applet / network stack settle after the menu appears.
     for (int i = 0; i < 3; ++i) svcSleepThread(1000000000ULL);
@@ -782,6 +826,7 @@ void workerMain() {
             static_cast<unsigned>(g.init_nrc), static_cast<unsigned>(g.init_src),
             g.host, g.port, g.have_token ? 1 : 0,
             static_cast<unsigned long long>(g.ledger_off), g.cfg_ver, g.bank_ver, g.menu_ota_ver);
+    logLocalNet();
 
     uint32_t tick = 0;
     uint32_t nextHb = 0, nextDl = 0, nextNetRetry = 0;
@@ -794,6 +839,7 @@ void workerMain() {
             if (tick == 0 || tick >= nextNetRetry) {
                 if (initNet()) {
                     syncLog("network services ready");
+                    logLocalNet();
                 } else {
                     nextNetRetry = tick + 15;
                     if (tick == 0) syncLog("network init failed nifm=0x%08x socket=0x%08x",

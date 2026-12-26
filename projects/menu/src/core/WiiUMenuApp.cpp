@@ -1262,6 +1262,7 @@ bool WiiUMenuApp::onCreate() {
             DebugLog::log("[mathlock] config.ini enabled -> forcing lockScreenEnabled");
         }
     }
+    switchu::mathlock::syncEnsureStarted();
     persistMissingIconPackHeal();
     m_appLayoutMode = m_config.appLayoutMode;
     m_iconStreamer.setCarouselWarmFloor(m_appLayoutMode == AppLayoutMode::DynamicLine);

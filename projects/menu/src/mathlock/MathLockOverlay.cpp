@@ -16,7 +16,22 @@ namespace {
 
 constexpr const char* kConfigPath = "sdmc:/config/mathlock/config.ini";
 constexpr const char* kReviewPath = "sdmc:/config/mathlock/review.ini";
+constexpr const char* kPetPath    = "sdmc:/config/mathlock/pet.ini";
+constexpr const char* kLedgerPath = "sdmc:/config/mathlock/ledger.jsonl";
+constexpr const char* kNotePath   = "sdmc:/config/mathlock/ota_note.txt";
 constexpr const char* kBankDir    = "sdmc:/config/mathlock/";
+
+// Answering screen geometry (1280x720 reference): question card on top, the
+// answering widgets on the left, the companion pet panel on the right.
+constexpr float kQuestionY = 70.f;
+constexpr float kQuestionH = 150.f;
+constexpr float kAreaX = 48.f;
+constexpr float kAreaW = 944.f;
+constexpr float kPanelX = 1012.f;
+constexpr float kPanelY = 244.f;
+constexpr float kPanelW = 220.f;
+constexpr float kPanelH = 350.f;
+constexpr float kFeedbackY = 636.f;
 
 const nxui::Color kBgTop(0.055f, 0.085f, 0.155f, 0.97f);
 const nxui::Color kBgBottom(0.02f, 0.03f, 0.055f, 0.97f);
@@ -30,9 +45,16 @@ const nxui::Color kGood(0.36f, 0.82f, 0.55f, 1.f);
 const nxui::Color kGoodBg(0.09f, 0.28f, 0.17f, 0.94f);
 const nxui::Color kWarn(0.98f, 0.66f, 0.32f, 1.f);
 const nxui::Color kWarnBg(0.32f, 0.19f, 0.08f, 0.94f);
+const nxui::Color kStar(1.f, 0.82f, 0.28f, 1.f);
 
 const char* kPadLabels[12] = {
     "1", "2", "3", "4", "5", "6", "7", "8", "9", "<-", "0", "确定"
+};
+
+const char* const kPetCnNames[ML_PET_SPRITE_COUNT] = {
+    "皮丘", "伊布", "妙蛙种子", "皮卡丘", "小火龙", "杰尼龟", "胖丁", "喵喵",
+    "可达鸭", "卡比兽", "梦幻", "妙蛙草", "火恐龙", "卡咪龟", "雷丘", "水伊布",
+    "雷伊布", "火伊布", "妙蛙花", "喷火龙", "水箭龟", "超梦"
 };
 
 uint64_t nowNs() {
@@ -97,6 +119,17 @@ void drawTextCentered(nxui::Renderer& ren, nxui::Font* f, const std::string& s,
     f->draw(ren, s, {cx - m.x * scale * 0.5f, cy - m.y * scale * 0.5f}, col, scale);
 }
 
+/// JSON string sanitizer matching the old sysmodule ledger writer.
+void jsonClean(const char* in, char* out, size_t cap) {
+    size_t j = 0;
+    for (const unsigned char* p = reinterpret_cast<const unsigned char*>(in ? in : "");
+         *p && j + 2 < cap; ++p) {
+        if (*p == '"' || *p == '\\' || *p < 0x20) { out[j++] = ' '; continue; }
+        out[j++] = static_cast<char>(*p);
+    }
+    out[j] = '\0';
+}
+
 } // namespace
 
 MathLockOverlay::MathLockOverlay() {
@@ -150,22 +183,181 @@ bool MathLockOverlay::begin(bool resumeIntent) {
     m_rt = MlRuntime{};
     ml_runtime_reset(&m_rt, &m_cfg, nowNs());
 
+    initRoundSession();
+
     m_toast.clear();
     m_toastLeft = 0.f;
     m_shake = 0.f;
+    // One-shot note left by the background OTA downloader ("reboot to apply").
+    if (FILE* nf = std::fopen(kNotePath, "rb")) {
+        char note[128] = {0};
+        if (std::fgets(note, sizeof(note), nf)) {
+            size_t n = std::strlen(note);
+            while (n && (note[n - 1] == '\n' || note[n - 1] == '\r')) note[--n] = '\0';
+            if (note[0]) {
+                m_toast = note;
+                m_toastLeft = 6.f;
+            }
+        }
+        std::fclose(nf);
+        std::remove(kNotePath);
+    }
     startRound();
 
     m_active = true;
     setVisible(true);
     m_waitRelease = true;
     m_suppressOpenTouch = true;
-    DebugLog::log("[mathlock] gate open resume=%d grade=%u Q=%u min=%u subject_mask=0x%02x",
+    DebugLog::log("[mathlock] gate open resume=%d grade=%u Q=%u min=%u subject_mask=0x%02x "
+                  "pet=%d stars=%u unlocked=%u",
                   resumeIntent ? 1 : 0, static_cast<unsigned>(m_cfg.grade),
                   static_cast<unsigned>(m_cfg.questions_per_unlock),
                   static_cast<unsigned>(m_cfg.min_correct_to_play),
-                  static_cast<unsigned>(m_cfg.subject_mask));
+                  static_cast<unsigned>(m_cfg.subject_mask),
+                  currentPetSpecies(), static_cast<unsigned>(m_pet.stars_bank),
+                  static_cast<unsigned>(m_pet.unlocked_count));
     return true;
 }
+
+/* ---------------- Pet companion / ledger session ---------------- */
+
+void MathLockOverlay::initRoundSession() {
+    // Background NAS sync (heartbeat + ledger + downlink + menu OTA). Idempotent.
+    syncEnsureStarted();
+
+    const uint32_t nowSec = static_cast<uint32_t>(std::time(nullptr));
+    bool hadPetFile = false;
+    if (FILE* pf = std::fopen(kPetPath, "rb")) {
+        hadPetFile = true;
+        std::fclose(pf);
+    }
+    ml_pet_load(&m_pet, kPetPath);
+    bool dirty = !hadPetFile;
+    if (m_pet.last_feed_ts == 0 || m_pet.last_feed_ts > nowSec + 86400u) {
+        // First run (or a wall clock that jumped backwards): start the slow
+        // hunger decay from now instead of letting it floor at 20.
+        m_pet.last_feed_ts = nowSec;
+        dirty = true;
+    }
+    if (!hadPetFile && m_cfg.pet_species < m_pet.unlocked_count) {
+        m_pet.selected = m_cfg.pet_species;
+    }
+    if (m_cfg.pet_unlock_all && m_pet.unlocked_count < ML_PET_SPRITE_COUNT) {
+        ml_pet_set_unlock_all(&m_pet, 1);
+        dirty = true;
+    }
+    if (m_pet.selected >= m_pet.unlocked_count) m_pet.selected = 0;
+    if (dirty) savePet();
+
+    // Recover the highest event_id already in ledger.jsonl so ids stay unique
+    // across reboots (NAS ingest is idempotent on (device_id, event_id)).
+    m_eventSeq = 0;
+    if (FILE* f = std::fopen(kLedgerPath, "rb")) {
+        char line[2048];
+        while (std::fgets(line, sizeof(line), f)) {
+            const char* p = std::strstr(line, "\"event_id\":");
+            if (!p) continue;
+            unsigned long id = std::strtoul(p + 11, nullptr, 10);
+            if (id > m_eventSeq && id <= 0xFFFFFFFFUL) m_eventSeq = static_cast<uint32_t>(id);
+        }
+        std::fclose(f);
+    }
+}
+
+void MathLockOverlay::savePet() {
+    if (ml_pet_save(&m_pet, kPetPath) != 0)
+        DebugLog::log("[mathlock] pet.ini save failed");
+}
+
+int MathLockOverlay::currentPetSpecies() const {
+    int s = static_cast<int>(m_pet.selected);
+    if (s < 0) s = 0;
+    const int cap = std::min<int>(static_cast<int>(m_pet.unlocked_count), ML_PET_SPRITE_COUNT);
+    if (cap > 0 && s >= cap) s = cap - 1;
+    if (s >= ML_PET_SPRITE_COUNT) s = ML_PET_SPRITE_COUNT - 1;
+    return s;
+}
+
+const char* MathLockOverlay::petSpeciesCn(int index) const {
+    if (index < 0 || index >= ML_PET_SPRITE_COUNT) return "伙伴";
+    return kPetCnNames[index];
+}
+
+float MathLockOverlay::petMood01() const {
+    const uint32_t nowSec = static_cast<uint32_t>(std::time(nullptr));
+    return static_cast<float>(ml_pet_mood_now(&m_pet, nowSec)) / 100.f;
+}
+
+void MathLockOverlay::feedPet() {
+    const uint32_t nowSec = static_cast<uint32_t>(std::time(nullptr));
+    const int r = ml_pet_feed(&m_pet, nowSec);
+    if (r < 0) {
+        showToast("星星不够，答对题目就能攒星星", 1.8f);
+        if (m_onSfx) m_onSfx(false);
+        return;
+    }
+    savePet();
+    m_feedPulse = 1.f;
+    if (r > 0 && r < ML_PET_SPRITE_COUNT) {
+        char msg[96];
+        std::snprintf(msg, sizeof(msg), "解锁新伙伴：%s！", petSpeciesCn(r));
+        showToast(msg, 2.4f);
+    } else {
+        showToast("吃得真开心！", 1.3f);
+    }
+    if (m_onSfx) m_onSfx(true);
+    DebugLog::log("[mathlock] pet fed: bank=%u feeds=%u unlocked=%u selected=%d",
+                  static_cast<unsigned>(m_pet.stars_bank),
+                  static_cast<unsigned>(m_pet.total_feeds),
+                  static_cast<unsigned>(m_pet.unlocked_count), currentPetSpecies());
+}
+
+void MathLockOverlay::switchPet(int delta) {
+    const int prev = currentPetSpecies();
+    const int next = ml_pet_select(&m_pet, delta);
+    if (next < 0 || next == prev) return;
+    savePet();
+    char msg[64];
+    std::snprintf(msg, sizeof(msg), "伙伴：%s", petSpeciesCn(next));
+    showToast(msg, 1.0f);
+}
+
+void MathLockOverlay::showToast(const std::string& msg, float seconds) {
+    m_toast = msg;
+    m_toastLeft = seconds;
+}
+
+void MathLockOverlay::appendLedger(const char* event, int delta, const MlQuestion& q,
+                                   const char* extra) {
+    FILE* f = std::fopen(kLedgerPath, "a");
+    if (!f) return;
+    char safeExtra[ML_PROMPT_MAX];
+    jsonClean(extra, safeExtra, sizeof(safeExtra));
+    char answer[ML_OPT_MAX];
+    if (q.answer_type == ML_ANSWER_CHOICE && q.answer >= 1 && q.answer <= 4) {
+        jsonClean(q.options[q.answer - 1], answer, sizeof(answer));
+    } else {
+        char num[24];
+        std::snprintf(num, sizeof(num), "%d", static_cast<int>(q.answer));
+        jsonClean(num, answer, sizeof(answer));
+    }
+    ++m_eventSeq;
+    std::fprintf(f,
+        "{\"event_id\":%u,\"ts\":%llu,\"event\":\"%s\",\"delta\":%d,"
+        "\"stars\":%u,\"today_stars\":%u,\"total_stars\":%u,\"seq\":%u,"
+        "\"correct\":%u,\"wrong\":%u,\"grade\":%u,"
+        "\"subject\":%u,\"qid\":%u,\"answer\":\"%s\",\"extra\":\"%s\"}\n",
+        m_eventSeq, static_cast<unsigned long long>(std::time(nullptr)), event, delta,
+        static_cast<unsigned>(m_rt.total_stars), static_cast<unsigned>(m_rt.today_stars),
+        static_cast<unsigned>(m_rt.total_stars), static_cast<unsigned>(m_rt.seq),
+        static_cast<unsigned>(m_rt.correct), static_cast<unsigned>(m_rt.wrong),
+        static_cast<unsigned>(m_cfg.grade),
+        static_cast<unsigned>(q.subject), static_cast<unsigned>(q.qid),
+        answer, safeExtra);
+    std::fclose(f);
+}
+
+/* ---------------- Round flow ---------------- */
 
 void MathLockOverlay::startRound() {
     const uint64_t now = nowNs();
@@ -174,6 +366,7 @@ void MathLockOverlay::startRound() {
     m_wrong = 0;
     m_answered = 0;
     m_roundCorrect = 0;
+    m_roundStars = 0;
     m_pendingUnlock = false;
     m_pendingRoundFailed = false;
     m_phase = Phase::Answering;
@@ -206,8 +399,7 @@ void MathLockOverlay::finish(bool ok) {
 
 void MathLockOverlay::openParentGate() {
     if (m_cfg.passcode_hash == 0) {
-        m_toast = "还没有设置家长密码";
-        m_toastLeft = 1.6f;
+        showToast("还没有设置家长密码", 1.6f);
         return;
     }
     m_phase = Phase::ParentPin;
@@ -220,8 +412,7 @@ void MathLockOverlay::openParentGate() {
 
 void MathLockOverlay::submitParentPin() {
     if (m_input.empty()) {
-        m_toast = "请先输入家长密码";
-        m_toastLeft = 1.2f;
+        showToast("请先输入家长密码", 1.2f);
         return;
     }
     const uint32_t h = ml_config_hash_passcode(m_input.c_str());
@@ -229,8 +420,7 @@ void MathLockOverlay::submitParentPin() {
         finish(true);
         return;
     }
-    m_toast = "家长密码不正确";
-    m_toastLeft = 1.4f;
+    showToast("家长密码不正确", 1.4f);
     m_shake = 1.f;
     m_input.clear();
     if (m_onSfx) m_onSfx(false);
@@ -239,15 +429,27 @@ void MathLockOverlay::submitParentPin() {
 void MathLockOverlay::submitAnswer(int32_t value) {
     if (m_phase != Phase::Answering) return;
     const uint64_t now = nowNs();
+    const uint32_t totalBefore = m_rt.total_stars;
     int unlocked = 0;
     const int res = ml_answer_submit_bank(&m_rt, &m_cfg, value, now, &unlocked, kBankDir);
     if (res < 0) return;
     std::snprintf(m_rt.last_prompt, sizeof(m_rt.last_prompt), "%s", m_q.prompt);
 
     if (res == 1) {
+        const uint32_t gained = m_rt.total_stars - totalBefore;
         m_correct++;
+        m_roundStars += static_cast<int>(gained);
         m_feedbackCorrect = true;
-        m_feedbackText = "答对了！";
+        if (gained > 0) {
+            ml_pet_add_stars(&m_pet, gained);
+            savePet();
+            m_feedbackText = "答对了！+1 颗星";
+            // Same rule as the old sysmodule: a "correct" ledger event is
+            // emitted only when stars were actually awarded (daily cap).
+            appendLedger("correct", 1, m_q, m_q.prompt);
+        } else {
+            m_feedbackText = "答对了！";
+        }
         if (m_onSfx) m_onSfx(true);
     } else {
         m_wrong++;
@@ -257,12 +459,17 @@ void MathLockOverlay::submitAnswer(int32_t value) {
         m_shake = 1.f;
         if (ml_review_add(&m_book, &m_q) >= 0)
             ml_review_save(&m_book, kReviewPath);
+        appendLedger("wrong", 0, m_q, m_q.prompt);
     }
     m_answered++;
     m_phase = Phase::Feedback;
     m_phaseTimer = 0.f;
     m_feedbackLeft = res == 1 ? 0.95f : 1.9f;
     m_pendingUnlock = unlocked != 0;
+    if (m_pendingUnlock) {
+        const uint16_t mins = ml_play_minutes_for_correct(&m_cfg, m_rt.correct);
+        appendLedger("unlock", static_cast<int>(mins), m_q, "playtime granted");
+    }
     m_pendingRoundFailed = !m_pendingUnlock && m_answered >= static_cast<int>(m_cfg.questions_per_unlock);
     m_input.clear();
 }
@@ -286,6 +493,28 @@ void MathLockOverlay::advanceAfterFeedback() {
     m_phaseTimer = 0.f;
 }
 
+/* ---------------- Geometry + input ---------------- */
+
+MathLockOverlay::PadGeom MathLockOverlay::padGeom(bool fullCanvas) const {
+    PadGeom g{};
+    g.boxW = 520.f;
+    g.boxH = 60.f;
+    g.boxY = 238.f;
+    g.keyW = 148.f;
+    g.keyH = 60.f;
+    g.gap = 10.f;
+    g.keyY = 312.f;
+    const float totalW = 3.f * g.keyW + 2.f * g.gap;
+    if (fullCanvas) {
+        g.boxX = (m_canvasW - g.boxW) * 0.5f;
+        g.keyX = (m_canvasW - totalW) * 0.5f;
+    } else {
+        g.boxX = kAreaX + (kAreaW - g.boxW) * 0.5f;
+        g.keyX = kAreaX + (kAreaW - totalW) * 0.5f;
+    }
+    return g;
+}
+
 void MathLockOverlay::handlePadKey(int key) {
     if (m_phase == Phase::ParentPin) {
         if (key >= 0) {
@@ -304,8 +533,7 @@ void MathLockOverlay::handlePadKey(int key) {
         if (!m_input.empty()) m_input.pop_back();
     } else if (key == -2) {
         if (m_input.empty()) {
-            m_toast = "请先输入答案";
-            m_toastLeft = 1.2f;
+            showToast("请先输入答案", 1.2f);
             return;
         }
         submitAnswer(std::atoi(m_input.c_str()));
@@ -313,25 +541,22 @@ void MathLockOverlay::handlePadKey(int key) {
 }
 
 int MathLockOverlay::hitPadKey(float x, float y) const {
-    const float keyW = 136.f, keyH = 64.f, gap = 12.f;
-    const float totalW = 3.f * keyW + 2.f * gap;
-    const float x0 = (m_canvasW - totalW) * 0.5f;
-    const float y0 = 362.f;
+    const PadGeom g = padGeom(m_phase == Phase::ParentPin);
     for (int i = 0; i < 12; i++) {
-        const float rx = x0 + (i % 3) * (keyW + gap);
-        const float ry = y0 + (i / 3) * (keyH + gap);
-        if (x >= rx && x <= rx + keyW && y >= ry && y <= ry + keyH)
+        const float rx = g.keyX + (i % 3) * (g.keyW + g.gap);
+        const float ry = g.keyY + (i / 3) * (g.keyH + g.gap);
+        if (x >= rx && x <= rx + g.keyW && y >= ry && y <= ry + g.keyH)
             return i;
     }
     return -1;
 }
 
 int MathLockOverlay::hitChoice(float x, float y) const {
-    const float x0 = 64.f, y0 = 286.f;
-    const float w = (m_canvasW - 128.f - 36.f) * 0.5f;
-    const float h = 108.f, gapY = 16.f;
+    const float x0 = kAreaX, y0 = 250.f;
+    const float w = (kAreaW - 16.f) * 0.5f;
+    const float h = 150.f, gapY = 16.f;
     for (int i = 0; i < 4; i++) {
-        const float rx = x0 + (i % 2) * (w + 36.f);
+        const float rx = x0 + (i % 2) * (w + 16.f);
         const float ry = y0 + (i / 2) * (h + gapY);
         if (x >= rx && x <= rx + w && y >= ry && y <= ry + h)
             return i;
@@ -341,6 +566,10 @@ int MathLockOverlay::hitChoice(float x, float y) const {
 
 bool MathLockOverlay::hitParentButton(float x, float y) const {
     return x >= m_canvasW - 176.f && x <= m_canvasW - 56.f && y >= 18.f && y <= 60.f;
+}
+
+bool MathLockOverlay::hitPetPanel(float x, float y) const {
+    return x >= kPanelX && x <= kPanelX + kPanelW && y >= kPanelY && y <= kPanelY + kPanelH;
 }
 
 void MathLockOverlay::handlePadInput(nxui::Input& input, bool touchLive) {
@@ -395,6 +624,13 @@ void MathLockOverlay::handleInput(nxui::Input& input) {
     const bool touchLive = !m_suppressOpenTouch;
     using B = nxui::Button;
 
+    // Companion pet controls (available while answering and during feedback).
+    if (m_phase == Phase::Answering || m_phase == Phase::Feedback) {
+        if (input.isDown(B::X)) feedPet();
+        if (input.isDown(B::L)) switchPet(-1);
+        if (input.isDown(B::R)) switchPet(1);
+    }
+
     switch (m_phase) {
     case Phase::Feedback:
         if (m_phaseTimer > 0.25f &&
@@ -423,6 +659,10 @@ void MathLockOverlay::handleInput(nxui::Input& input) {
         break;
     }
 
+    if (touchLive && input.touchDown() && hitPetPanel(input.touchX(), input.touchY())) {
+        feedPet();
+        return;
+    }
     if (touchLive && input.touchDown() && hitParentButton(input.touchX(), input.touchY())) {
         openParentGate();
         return;
@@ -453,6 +693,8 @@ void MathLockOverlay::handleInput(nxui::Input& input) {
 void MathLockOverlay::update(float dt) {
     if (!m_active) return;
     m_phaseTimer += dt;
+    m_petAnim += dt;
+    if (m_feedPulse > 0.f) m_feedPulse = std::max(0.f, m_feedPulse - dt * 2.2f);
     if (m_shake > 0.f) m_shake = std::max(0.f, m_shake - dt * 4.f);
     if (m_toastLeft > 0.f) m_toastLeft = std::max(0.f, m_toastLeft - dt);
 
@@ -464,7 +706,7 @@ void MathLockOverlay::update(float dt) {
             return;
         }
     }
-    if (m_phase == Phase::Unlocked && m_phaseTimer >= 0.9f) {
+    if (m_phase == Phase::Unlocked && m_phaseTimer >= 1.6f) {
         finish(true);
         return;
     }
@@ -478,6 +720,7 @@ void MathLockOverlay::update(float dt) {
                 m_answered++;
                 if (ml_review_add(&m_book, &m_q) >= 0)
                     ml_review_save(&m_book, kReviewPath);
+                appendLedger("wrong", 0, m_q, m_q.prompt);
                 m_feedbackCorrect = false;
                 m_feedbackText = std::string("时间到，正确答案是 ") + answerText(m_q);
                 m_phase = Phase::Feedback;
@@ -489,6 +732,60 @@ void MathLockOverlay::update(float dt) {
                     m_answered >= static_cast<int>(m_cfg.questions_per_unlock);
             }
         }
+    }
+}
+
+/* ---------------- Pet rendering helpers ---------------- */
+
+void MathLockOverlay::ensurePetTexture(nxui::Renderer& ren) {
+    const int species = currentPetSpecies();
+    if (m_petTexSpecies == species && (m_petTex.valid() || m_petTexFailed)) return;
+
+    // 96x(96*8) RGBA8 atlas: one row-band per animation frame.
+    static uint8_t atlas[ML_PET_SPRITE_W * ML_PET_SPRITE_H * ML_PET_ANIM_FRAMES * 4];
+    static uint16_t framePx[ML_PET_SPRITE_W * ML_PET_SPRITE_H];
+    constexpr int kPixels = ML_PET_SPRITE_W * ML_PET_SPRITE_H;
+    for (int f = 0; f < ML_PET_ANIM_FRAMES; ++f) {
+        ml_pet_sprite_decode_frame(static_cast<uint8_t>(species), static_cast<uint8_t>(f), framePx);
+        uint8_t* dst = atlas + static_cast<size_t>(f) * kPixels * 4;
+        for (int i = 0; i < kPixels; ++i) {
+            const uint16_t p = framePx[i];
+            dst[i * 4 + 0] = static_cast<uint8_t>((p & 0xF) * 17);
+            dst[i * 4 + 1] = static_cast<uint8_t>(((p >> 4) & 0xF) * 17);
+            dst[i * 4 + 2] = static_cast<uint8_t>(((p >> 8) & 0xF) * 17);
+            dst[i * 4 + 3] = static_cast<uint8_t>(((p >> 12) & 0xF) * 17);
+        }
+    }
+    if (m_petTex.loadFromPixels(ren.gpu(), ren, atlas,
+                                ML_PET_SPRITE_W, ML_PET_SPRITE_H * ML_PET_ANIM_FRAMES)) {
+        m_petTexSpecies = species;
+        m_petTexFailed = false;
+    } else {
+        m_petTexFailed = true;
+        DebugLog::log("[mathlock] pet texture load failed species=%d", species);
+    }
+}
+
+void MathLockOverlay::drawPetSprite(nxui::Renderer& ren, float cx, float cy, float size,
+                                    float alpha) {
+    const int species = currentPetSpecies();
+    ensurePetTexture(ren);
+    if (m_petTex.valid() && m_petTexSpecies == species) {
+        const float mood = petMood01();
+        const int frame = static_cast<int>(m_petAnim * (4.5f + 5.0f * mood)) % ML_PET_ANIM_FRAMES;
+        const float bob = std::sin(m_petAnim * 2.6f) * std::max(2.f, size * 0.02f);
+        const nxui::Rect dst{cx - size * 0.5f, cy - size * 0.5f + bob, size, size};
+        ren.drawTextureSub(&m_petTex,
+                           {0.f, static_cast<float>(frame * ML_PET_SPRITE_H),
+                            static_cast<float>(ML_PET_SPRITE_W), static_cast<float>(ML_PET_SPRITE_H)},
+                           dst, nxui::Color(1.f, 1.f, 1.f, alpha));
+    } else {
+        // Fallback placeholder so the panel still reads as a companion.
+        ren.drawCircle({cx, cy}, size * 0.28f, nxui::Color(0.42f, 0.52f, 0.72f, alpha));
+        ren.drawCircle({cx - size * 0.12f, cy - size * 0.06f}, size * 0.045f,
+                       nxui::Color(0.06f, 0.08f, 0.12f, alpha));
+        ren.drawCircle({cx + size * 0.12f, cy - size * 0.06f}, size * 0.045f,
+                       nxui::Color(0.06f, 0.08f, 0.12f, alpha));
     }
 }
 
@@ -512,22 +809,22 @@ void MathLockOverlay::drawHeader(nxui::Renderer& ren, const char* title,
 
 void MathLockOverlay::drawQuestion(nxui::Renderer& ren) {
     const float shakeX = m_shake > 0.f ? std::sin(m_shake * 40.f) * 5.f * m_shake : 0.f;
-    const nxui::Rect card{56.f + shakeX, 78.f, m_canvasW - 112.f, 176.f};
+    const nxui::Rect card{56.f + shakeX, kQuestionY, m_canvasW - 112.f, kQuestionH};
     ren.drawRoundedRect(card, kCard, 22.f);
     ren.drawRoundedRectOutline(card, kCardEdge, 22.f, 1.5f);
 
     auto* font = m_font;
     if (!font) return;
-    const float areaX = card.x + 40.f;
-    const float areaY = card.y + 18.f;
-    const float areaW = card.width - 80.f;
-    const float areaH = card.height - 36.f;
+    const float areaX = card.x + 36.f;
+    const float areaY = card.y + 16.f;
+    const float areaW = card.width - 72.f;
+    const float areaH = card.height - 32.f;
     const float baseH = std::max(12.f, font->measure("国字Ag").y);
 
     const float scales[] = {1.0f, 0.92f, 0.84f, 0.76f, 0.68f, 0.6f};
     for (float s : scales) {
         auto lines = wrapLines(font, m_q.prompt, areaW, s);
-        const float lh = baseH * s * 1.22f;
+        const float lh = baseH * s * 1.2f;
         if (lines.size() * lh <= areaH || s <= 0.6f) {
             float y = areaY + (areaH - lines.size() * lh) * 0.5f;
             for (const auto& l : lines) {
@@ -552,19 +849,19 @@ void MathLockOverlay::drawQuestion(nxui::Renderer& ren) {
 void MathLockOverlay::drawChoices(nxui::Renderer& ren) {
     auto* font = m_font;
     if (!font) return;
-    const float x0 = 64.f, y0 = 286.f;
-    const float w = (m_canvasW - 128.f - 36.f) * 0.5f;
-    const float h = 108.f, gapY = 16.f;
+    const float x0 = kAreaX, y0 = 250.f;
+    const float w = (kAreaW - 16.f) * 0.5f;
+    const float h = 150.f, gapY = 16.f;
     const float baseH = std::max(12.f, font->measure("国字Ag").y);
 
     for (int i = 0; i < 4; i++) {
-        const nxui::Rect r{x0 + (i % 2) * (w + 36.f), y0 + (i / 2) * (h + gapY), w, h};
+        const nxui::Rect r{x0 + (i % 2) * (w + 16.f), y0 + (i / 2) * (h + gapY), w, h};
         const bool focus = (i == m_choiceFocus) && (m_phase == Phase::Answering);
         ren.drawRoundedRect(r, focus ? kKeyFocus : kKey, 18.f);
         ren.drawRoundedRectOutline(r, focus ? nxui::Color(0.8f, 0.9f, 1.f, 0.9f) : kCardEdge,
                                    18.f, focus ? 2.f : 1.f);
 
-        const float cx = r.x + 46.f;
+        const float cx = r.x + 44.f;
         const float cy = r.y + r.height * 0.5f;
         ren.drawCircle({cx, cy}, 21.f,
                        focus ? nxui::Color(1.f, 1.f, 1.f, 0.95f) : nxui::Color(0.28f, 0.34f, 0.44f, 1.f));
@@ -572,13 +869,13 @@ void MathLockOverlay::drawChoices(nxui::Renderer& ren) {
         drawTextCentered(ren, font, letter, cx, cy,
                          focus ? nxui::Color(0.10f, 0.22f, 0.42f, 1.f) : kText, 0.82f);
 
-        const float tx = r.x + 80.f;
-        const float tw = r.width - 100.f;
-        const float scales[] = {1.0f, 0.9f, 0.8f, 0.72f, 0.64f};
+        const float tx = r.x + 78.f;
+        const float tw = r.width - 96.f;
+        const float scales[] = {1.0f, 0.9f, 0.82f, 0.74f, 0.66f};
         for (float s : scales) {
             auto lines = wrapLines(font, m_q.options[i], tw, s);
             const float lh = baseH * s * 1.12f;
-            if ((lines.size() <= 3 && lines.size() * lh <= r.height - 16.f) || s <= 0.64f) {
+            if ((lines.size() <= 3 && lines.size() * lh <= r.height - 18.f) || s <= 0.66f) {
                 float y = r.y + (r.height - lines.size() * lh) * 0.5f;
                 for (const auto& l : lines) {
                     font->draw(ren, l, {tx, y}, kText, s);
@@ -591,11 +888,12 @@ void MathLockOverlay::drawChoices(nxui::Renderer& ren) {
 }
 
 void MathLockOverlay::drawNumberPad(nxui::Renderer& ren, const std::string& value,
-                                    bool masked) {
+                                    bool masked, bool fullCanvas) {
     auto* font = m_font;
     if (!font) return;
+    const PadGeom g = padGeom(fullCanvas);
 
-    const nxui::Rect box{(m_canvasW - 520.f) * 0.5f, 274.f, 520.f, 66.f};
+    const nxui::Rect box{g.boxX, g.boxY, g.boxW, g.boxH};
     ren.drawRoundedRect(box, nxui::Color(0.10f, 0.125f, 0.18f, 0.95f), 16.f);
     ren.drawRoundedRectOutline(box, kCardEdge, 16.f, 1.5f);
 
@@ -611,12 +909,9 @@ void MathLockOverlay::drawNumberPad(nxui::Renderer& ren, const std::string& valu
         drawTextCentered(ren, font, shown + (masked ? "" : "_"), cx, cy, kText, 1.05f);
     }
 
-    const float keyW = 136.f, keyH = 64.f, gap = 12.f;
-    const float totalW = 3.f * keyW + 2.f * gap;
-    const float x0 = (m_canvasW - totalW) * 0.5f;
-    const float y0 = 362.f;
     for (int i = 0; i < 12; i++) {
-        const nxui::Rect r{x0 + (i % 3) * (keyW + gap), y0 + (i / 3) * (keyH + gap), keyW, keyH};
+        const nxui::Rect r{g.keyX + (i % 3) * (g.keyW + g.gap),
+                           g.keyY + (i / 3) * (g.keyH + g.gap), g.keyW, g.keyH};
         const bool focus = (i == m_padFocus);
         ren.drawRoundedRect(r, focus ? kKeyFocus : kKey, 14.f);
         ren.drawRoundedRectOutline(r, focus ? nxui::Color(0.8f, 0.9f, 1.f, 0.85f) : kCardEdge,
@@ -625,8 +920,49 @@ void MathLockOverlay::drawNumberPad(nxui::Renderer& ren, const std::string& valu
         const bool chinese = (i == 11);
         auto* f = chinese ? (m_smallFont ? m_smallFont : font) : font;
         drawTextCentered(ren, f, label, r.x + r.width * 0.5f, r.y + r.height * 0.5f,
-                         kText, chinese ? 0.95f : 0.95f);
+                         kText, 0.95f);
     }
+}
+
+void MathLockOverlay::drawPetPanel(nxui::Renderer& ren) {
+    auto* font = m_font;
+    auto* small = m_smallFont ? m_smallFont : m_font;
+    if (!font || !small) return;
+
+    const nxui::Rect panel{kPanelX, kPanelY, kPanelW, kPanelH};
+    ren.drawRoundedRect(panel, kCard, 22.f);
+    ren.drawRoundedRectOutline(panel, kCardEdge, 22.f, 1.5f);
+
+    const uint32_t nowSec = static_cast<uint32_t>(std::time(nullptr));
+    const float cx = kPanelX + kPanelW * 0.5f;
+
+    // Stars bank line: gold dot + count on the left, today's gain on the right.
+    ren.drawCircle({kPanelX + 28.f, kPanelY + 26.f}, 9.f, kStar);
+    char buf[64];
+    std::snprintf(buf, sizeof(buf), "%u", static_cast<unsigned>(m_pet.stars_bank));
+    font->draw(ren, buf, {kPanelX + 44.f, kPanelY + 12.f}, kText, 0.95f);
+    std::snprintf(buf, sizeof(buf), "今日+%u", static_cast<unsigned>(m_rt.today_stars));
+    const auto bm = small->measure(buf);
+    small->draw(ren, buf, {kPanelX + kPanelW - 14.f - bm.x, kPanelY + 16.f}, kMuted, 0.85f);
+
+    // Companion sprite (bobs idle, pulses when fed).
+    const float size = 192.f * (1.f + 0.10f * m_feedPulse);
+    drawPetSprite(ren, cx, kPanelY + 122.f, size);
+
+    // Name.
+    drawTextCentered(ren, font, petSpeciesCn(currentPetSpecies()), cx, kPanelY + 250.f, kText, 0.95f);
+
+    // Mood line.
+    const float mood = petMood01();
+    const char* moodText = mood >= 0.8f ? "心情超好" : (mood >= 0.5f ? "心情不错" : "有点饿了，喂喂它吧");
+    drawTextCentered(ren, small, moodText, cx, kPanelY + 280.f,
+                     mood >= 0.5f ? kMuted : kWarn, 0.8f);
+
+    // Collection counter + controls hint.
+    std::snprintf(buf, sizeof(buf), "图鉴 %u / %u",
+                  static_cast<unsigned>(m_pet.unlocked_count), static_cast<unsigned>(ML_PET_SPRITE_COUNT));
+    drawTextCentered(ren, small, buf, cx, kPanelY + 306.f, kMuted, 0.78f);
+    drawTextCentered(ren, small, "X 喂食 · L/R 换伙伴", cx, kPanelY + 332.f, kMuted, 0.7f);
 }
 
 void MathLockOverlay::drawFeedback(nxui::Renderer& ren) {
@@ -636,7 +972,7 @@ void MathLockOverlay::drawFeedback(nxui::Renderer& ren) {
     const auto m = font->measure(m_feedbackText);
     const float pillW = m.x * scale + 72.f;
     const float pillH = 58.f;
-    const nxui::Rect pill{(m_canvasW - pillW) * 0.5f, 556.f, pillW, pillH};
+    const nxui::Rect pill{(m_canvasW - pillW) * 0.5f, kFeedbackY, pillW, pillH};
     ren.drawRoundedRect(pill, m_feedbackCorrect ? kGoodBg : kWarnBg, 29.f);
     ren.drawRoundedRectOutline(pill, m_feedbackCorrect ? kGood : kWarn, 29.f, 1.8f);
     drawTextCentered(ren, font, m_feedbackText, m_canvasW * 0.5f, pill.y + pillH * 0.5f,
@@ -649,7 +985,7 @@ void MathLockOverlay::drawToast(nxui::Renderer& ren, const std::string& msg) {
     const auto m = font->measure(msg);
     const float pillW = m.x + 44.f;
     const float pillH = 44.f;
-    const nxui::Rect pill{(m_canvasW - pillW) * 0.5f, 566.f, pillW, pillH};
+    const nxui::Rect pill{(m_canvasW - pillW) * 0.5f, kFeedbackY + 6.f, pillW, pillH};
     ren.drawRoundedRect(pill, nxui::Color(0.14f, 0.17f, 0.24f, 0.96f), 22.f);
     drawTextCentered(ren, font, msg, m_canvasW * 0.5f, pill.y + pillH * 0.5f, kText, 1.f);
 }
@@ -679,16 +1015,28 @@ void MathLockOverlay::drawUnlocked(nxui::Renderer& ren) {
     drawBackdrop(ren);
     auto* font = m_font;
     auto* small = m_smallFont ? m_smallFont : m_font;
-    const float cx = m_canvasW * 0.5f;
-    if (font) {
-        drawTextCentered(ren, font, "太棒了，解锁成功！", cx, m_canvasH * 0.5f - 34.f, kGood, 1.35f);
-    }
+    if (!font) return;
+
+    // Companion on the left, reward summary on the right.
+    drawPetSprite(ren, m_canvasW * 0.5f - 250.f, m_canvasH * 0.5f - 16.f, 288.f);
+    const float tx = m_canvasW * 0.5f - 60.f;
+    font->draw(ren, "太棒了，解锁成功！", {tx, 196.f}, kGood, 1.3f);
+
+    char line[128];
+    std::snprintf(line, sizeof(line), "这一轮答对 %d 题", m_correct);
+    font->draw(ren, line, {tx, 286.f}, kText, 1.0f);
+
     if (small) {
-        char line[96];
-        std::snprintf(line, sizeof(line), "这一轮答对 %d 题", m_correct);
-        drawTextCentered(ren, small, line, cx, m_canvasH * 0.5f + 38.f, kMuted, 1.f);
-        drawTextCentered(ren, small, m_resume ? "正在回到游戏…" : "正在进入主菜单…",
-                         cx, m_canvasH * 0.5f + 78.f, kMuted, 0.95f);
+        std::snprintf(line, sizeof(line), "这轮得到 %d 颗星 · 今日共 %u 颗",
+                      m_roundStars, static_cast<unsigned>(m_rt.today_stars));
+        ren.drawCircle({tx + 9.f, 360.f}, 9.f, kStar);
+        small->draw(ren, line, {tx + 28.f, 346.f}, kStar, 0.95f);
+
+        std::snprintf(line, sizeof(line), "%s 心情不错", petSpeciesCn(currentPetSpecies()));
+        small->draw(ren, line, {tx, 396.f}, kMuted, 0.9f);
+
+        small->draw(ren, m_resume ? "正在回到游戏…" : "正在进入主菜单…",
+                    {tx, 468.f}, kMuted, 0.95f);
     }
 }
 
@@ -698,9 +1046,9 @@ void MathLockOverlay::drawParent(nxui::Renderer& ren) {
     auto* font = m_font;
     auto* small = m_smallFont ? m_smallFont : m_font;
     if (font) {
-        drawTextCentered(ren, font, "请输入家长密码", m_canvasW * 0.5f, 232.f, kText, 1.1f);
+        drawTextCentered(ren, font, "请输入家长密码", m_canvasW * 0.5f, 196.f, kText, 1.1f);
     }
-    drawNumberPad(ren, m_input, true);
+    drawNumberPad(ren, m_input, true, true);
     if (m_toastLeft > 0.f && !m_toast.empty()) drawToast(ren, m_toast);
     if (small) {
         const char* hint = "输入后按 确定 · B 键返回答题";
@@ -734,12 +1082,16 @@ void MathLockOverlay::render(nxui::Renderer& ren) {
     drawHeader(ren, "学习解锁", right);
     drawQuestion(ren);
     if (m_q.answer_type == ML_ANSWER_CHOICE) drawChoices(ren);
-    else drawNumberPad(ren, m_input, false);
+    else drawNumberPad(ren, m_input, false, false);
+    drawPetPanel(ren);
 
-    if (m_phase == Phase::Feedback) drawFeedback(ren);
-    else if (m_toastLeft > 0.f && !m_toast.empty()) drawToast(ren, m_toast);
+    if (m_phase == Phase::Feedback) {
+        drawFeedback(ren);
+    } else if (m_toastLeft > 0.f && !m_toast.empty()) {
+        drawToast(ren, m_toast);
+    }
 
-    if (m_smallFont) {
+    if (m_smallFont && m_phase != Phase::Feedback && !(m_toastLeft > 0.f && !m_toast.empty())) {
         const char* hint = "方向键移动 · A 确认 · 也可以直接触摸屏幕";
         const auto m = m_smallFont->measure(hint);
         m_smallFont->draw(ren, hint, {(m_canvasW - m.x) * 0.5f, m_canvasH - 32.f}, kMuted);

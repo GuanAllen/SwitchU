@@ -3,6 +3,7 @@
 #include <nxui/core/Font.hpp>
 #include <nxui/core/Input.hpp>
 #include <nxui/core/Renderer.hpp>
+#include <nxui/core/Texture.hpp>
 #include <nxui/Theme.hpp>
 #include <nxui/widgets/GlassWidget.hpp>
 
@@ -12,13 +13,16 @@
 
 extern "C" {
 #include "ml_core.h"
+#include "ml_pet.h"
 #include "ml_review.h"
 }
+
+#include "ml_sync.hpp"
 
 namespace switchu::mathlock {
 
 /// Math unlock gate built on top of SwitchU's LockScreen auth gate.
-/// Configuration and question bank live on the SD card under
+/// Configuration, question bank, pet state and ledger live on the SD card under
 /// sdmc:/config/mathlock/ (same files the old sysmodule used).
 class MathLockOverlay : public nxui::GlassWidget {
 public:
@@ -46,6 +50,11 @@ public:
 private:
     enum class Phase { Answering, Feedback, RoundFailed, Unlocked, ParentPin };
 
+    struct PadGeom {
+        float boxX, boxY, boxW, boxH;
+        float keyX, keyY, keyW, keyH, gap;
+    };
+
     void startRound();
     void refreshQuestion();
     void submitAnswer(int32_t value);
@@ -57,13 +66,29 @@ private:
     int hitPadKey(float x, float y) const;
     int hitChoice(float x, float y) const;
     bool hitParentButton(float x, float y) const;
+    bool hitPetPanel(float x, float y) const;
     void advanceAfterFeedback();
+    PadGeom padGeom(bool fullCanvas) const;
+
+    // Pet companion + ledger + rewards
+    void initRoundSession();
+    void savePet();
+    void feedPet();
+    void switchPet(int delta);
+    void showToast(const std::string& msg, float seconds = 1.6f);
+    void appendLedger(const char* event, int delta, const MlQuestion& q, const char* extra);
+    int currentPetSpecies() const;
+    const char* petSpeciesCn(int index) const;
+    void ensurePetTexture(nxui::Renderer& ren);
+    void drawPetSprite(nxui::Renderer& ren, float cx, float cy, float size, float alpha = 1.f);
+    float petMood01() const;
 
     void drawBackdrop(nxui::Renderer& ren);
     void drawHeader(nxui::Renderer& ren, const char* title, const std::string& right);
     void drawQuestion(nxui::Renderer& ren);
     void drawChoices(nxui::Renderer& ren);
-    void drawNumberPad(nxui::Renderer& ren, const std::string& value, bool masked);
+    void drawNumberPad(nxui::Renderer& ren, const std::string& value, bool masked, bool fullCanvas);
+    void drawPetPanel(nxui::Renderer& ren);
     void drawFeedback(nxui::Renderer& ren);
     void drawToast(nxui::Renderer& ren, const std::string& msg);
     void drawRoundFailed(nxui::Renderer& ren);
@@ -88,8 +113,18 @@ private:
     int m_wrong = 0;
     int m_answered = 0;
     int m_roundCorrect = 0;
+    int m_roundStars = 0;
     bool m_pendingUnlock = false;
     bool m_pendingRoundFailed = false;
+
+    // Companion pet (stars bank / feeding / collection)
+    MlPet m_pet{};
+    uint32_t m_eventSeq = 0;
+    float m_petAnim = 0.f;
+    float m_feedPulse = 0.f;
+    nxui::Texture m_petTex;
+    int m_petTexSpecies = -1;
+    bool m_petTexFailed = false;
 
     std::string m_input; // typed digits (number answer or parent PIN)
     int m_padFocus = 11;    // 0-8 digits 1..9, 9 backspace, 10 zero, 11 ok

@@ -1256,6 +1256,12 @@ bool WiiUMenuApp::onCreate() {
         return preferPosterIconData(titleId);
     });
     m_config.load();
+    if (switchu::mathlock::MathLockOverlay::configEnabled()) {
+        if (!m_config.lockScreenEnabled) {
+            m_config.lockScreenEnabled = true;
+            DebugLog::log("[mathlock] config.ini enabled -> forcing lockScreenEnabled");
+        }
+    }
     persistMissingIconPackHeal();
     m_appLayoutMode = m_config.appLayoutMode;
     m_iconStreamer.setCarouselWarmFloor(m_appLayoutMode == AppLayoutMode::DynamicLine);
@@ -2246,6 +2252,7 @@ void WiiUMenuApp::reflowHomeShell() {
     if (m_progressDialog) m_progressDialog->setCanvasSize(canvasW, canvasH);
     if (m_lockScreen) m_lockScreen->setCanvasSize(canvasW, canvasH);
     if (m_lockAuthOverlay) m_lockAuthOverlay->setCanvasSize(canvasW, canvasH);
+    if (m_mathLockOverlay) m_mathLockOverlay->setCanvasSize(canvasW, canvasH);
     if (m_launchAnim) m_launchAnim->setCanvasSize(canvasW, canvasH);
     if (m_folderBackdrop) m_folderBackdrop->setCanvasSize(canvasW, canvasH);
     if (m_quickSettings) m_quickSettings->setCanvasSize(canvasW, canvasH);
@@ -10240,6 +10247,8 @@ void WiiUMenuApp::buildGrid() {
     m_lockScreen->setZoomDir(m_config.lockScreenZoomDir);
     m_lockScreen->setWipeDir(m_config.lockScreenWipeDir);
     m_lockScreen->setAuthGate([this](bool resume) -> bool {
+        if (beginMathLockGate(resume))
+            return false;
         if (!m_lockAuthStore.isEnabled())
             return true;
         m_lockAuthFlow = LockAuthFlow::Unlock;
@@ -10845,12 +10854,25 @@ void WiiUMenuApp::buildGrid() {
         handleLockAuthDone(action);
     });
 
+    m_mathLockOverlay = std::make_shared<switchu::mathlock::MathLockOverlay>();
+    m_mathLockOverlay->setFonts(&m_fontNormal, &m_fontSmall);
+    m_mathLockOverlay->setTheme(&m_theme);
+    m_mathLockOverlay->setCanvasSize(m_homeLayout.logicalW(), m_homeLayout.logicalH());
+    m_mathLockOverlay->setOnSfx([this](bool ok) {
+        m_audio.playSfx(ok ? Sfx::Activate : Sfx::ModalShow);
+    });
+    m_mathLockOverlay->setOnDone([this](bool resume) {
+        using PA = switchu::lockauth::LockAuthOverlay::PendingAction;
+        handleLockAuthDone(resume ? PA::UnlockResume : PA::UnlockHome);
+    });
+
     m_overlayLayer->addChild(m_homeLayoutMenu);
     m_overlayLayer->addChild(m_contextMenu);
     m_overlayLayer->addChild(m_dialog);
     m_overlayLayer->addChild(m_progressDialog);
     m_overlayLayer->addChild(m_lockScreen);
     m_overlayLayer->addChild(m_lockAuthOverlay);
+    m_overlayLayer->addChild(m_mathLockOverlay);
     m_overlayLayer->addChild(m_launchAnim);
 
     root.addChild(m_bgLayer);
@@ -11245,7 +11267,9 @@ void WiiUMenuApp::finalizeRefresh() {
         icon->forceVisible();
     // Wake refresh rebuilds the grid under Lock. Do not leave focus on a tile
     // the Lock plane is covering — Sign-in / Lock own input until unlock.
-    if (m_lockAuthOverlay && m_lockAuthOverlay->isActive())
+    if (m_mathLockOverlay && m_mathLockOverlay->isActive())
+        focusManager().setFocus(m_mathLockOverlay.get());
+    else if (m_lockAuthOverlay && m_lockAuthOverlay->isActive())
         focusManager().setFocus(m_lockAuthOverlay.get());
     else if (m_lockViewActive && m_lockScreen)
         focusManager().setFocus(m_lockScreen.get());
@@ -11278,6 +11302,8 @@ void WiiUMenuApp::onUpdate(float dt) {
             // so power→sleep can show the chosen transition before frames stop.
             if (m_lockAuthOverlay && m_lockAuthOverlay->isActive())
                 m_lockAuthOverlay->update(dt);
+            if (m_mathLockOverlay && m_mathLockOverlay->isActive())
+                m_mathLockOverlay->update(dt);
             if (m_lockScreen && m_lockScreen->isActive())
                 m_lockScreen->update(dt);
             nxui::AnimationManager::instance().update(dt);
@@ -11390,7 +11416,9 @@ void WiiUMenuApp::enterLockView(bool instant) {
         if (m_bgLayer)
             m_bgLayer->setVisible(true);
         raiseLockInputStack();
-        if (m_lockAuthOverlay && m_lockAuthOverlay->isActive())
+        if (m_mathLockOverlay && m_mathLockOverlay->isActive())
+            focusManager().setFocus(m_mathLockOverlay.get());
+        else if (m_lockAuthOverlay && m_lockAuthOverlay->isActive())
             focusManager().setFocus(m_lockAuthOverlay.get());
         else
             focusManager().setFocus(m_lockScreen.get());
@@ -11545,6 +11573,19 @@ bool WiiUMenuApp::beginLockAuthOverlayOrPassword(switchu::lockauth::Mode mode,
     return true;
 }
 
+bool WiiUMenuApp::beginMathLockGate(bool resumeIntent) {
+    if (!m_mathLockOverlay)
+        return false;
+    if (!m_mathLockOverlay->begin(resumeIntent))
+        return false;
+    m_lockAuthFlow = LockAuthFlow::Unlock;
+    m_lockAuthResumeIntent = resumeIntent;
+    DebugLog::log("[mathlock] gate opened resume=%d", resumeIntent ? 1 : 0);
+    raiseLockInputStack();
+    focusManager().setFocus(m_mathLockOverlay.get());
+    return true;
+}
+
 void WiiUMenuApp::raiseLockInputStack() {
     if (!m_overlayLayer)
         return;
@@ -11555,6 +11596,10 @@ void WiiUMenuApp::raiseLockInputStack() {
     if (m_lockAuthOverlay) {
         m_overlayLayer->removeChild(m_lockAuthOverlay.get());
         m_overlayLayer->addChild(m_lockAuthOverlay);
+    }
+    if (m_mathLockOverlay) {
+        m_overlayLayer->removeChild(m_mathLockOverlay.get());
+        m_overlayLayer->addChild(m_mathLockOverlay);
     }
     if (m_launchAnim) {
         m_overlayLayer->removeChild(m_launchAnim.get());
@@ -13938,7 +13983,8 @@ void WiiUMenuApp::onUpdateAwake(float dt) {
     if (!debugTouchBlocked && !textEntryActive && dialogActiveNow)
         m_dialog->handleTouch(app().input());
 
-    const bool lockAuthActive = m_lockAuthOverlay && m_lockAuthOverlay->isActive();
+    const bool lockAuthActive = (m_lockAuthOverlay && m_lockAuthOverlay->isActive()) ||
+                                (m_mathLockOverlay && m_mathLockOverlay->isActive());
     // Dialog is modal for touch: do not also feed Settings / Theme Shop / etc.
     // or button taps pass through to whatever is behind the popup.
     const bool overlayTouchOk = !debugTouchBlocked && !textEntryActive
@@ -13984,7 +14030,9 @@ void WiiUMenuApp::onUpdateAwake(float dt) {
     if (!debugTouchBlocked && m_progressDialog && m_progressDialog->isActive())
         m_progressDialog->handleTouch(app().input());
 
-    if (!debugTouchBlocked && m_lockAuthOverlay && m_lockAuthOverlay->isActive()) {
+    if (!debugTouchBlocked && m_mathLockOverlay && m_mathLockOverlay->isActive()) {
+        m_mathLockOverlay->handleInput(app().input());
+    } else if (!debugTouchBlocked && m_lockAuthOverlay && m_lockAuthOverlay->isActive()) {
         m_lockAuthOverlay->handleInput(app().input());
     } else if (!debugTouchBlocked && m_lockViewActive && m_lockScreen
                && !(m_textEntry && m_textEntry->isActive())) {
@@ -14008,6 +14056,7 @@ void WiiUMenuApp::onUpdateAwake(float dt) {
         && !(m_quickSettings && m_quickSettings->isActive())
         && !(m_textEntry && m_textEntry->isActive())
         && !(m_lockAuthOverlay && m_lockAuthOverlay->isActive())
+        && !(m_mathLockOverlay && m_mathLockOverlay->isActive())
         && !m_launchAnim->isPlaying())
     {
         auto* cur = focusManager().current();

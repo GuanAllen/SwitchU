@@ -190,13 +190,14 @@ target("SwitchU")
     if not is_plat("cross") then return end
 
     set_toolchains("devkita64")
-    set_languages("c++20")
+    set_languages("c++20", "c99")
     add_rules("switch")
 
     add_deps("nxui")
     add_includedirs("projects/common/include", {public = false})
     add_includedirs("projects/menu/src", {public = false})
     add_files("projects/menu/src/**.cpp")
+    add_files("projects/menu/src/mathlock/*.c")
     add_packages("nlohmann_json", "fmt", "libsdl", "libsdl_mixer", "libsdl_ttf", "zlib", "libwebp", "libcurl", "curlpp")
     add_linkgroups("SDL2_ttf", "harfbuzz-subset", "harfbuzz", "freetype", "png16", "bz2", "z", {group = true})
     add_linkgroups("SDL2_mixer", "FLAC++", "FLAC", "vorbisidec", "ogg", "modplug", "opusurl", "opusfile", "opus", {group = true})

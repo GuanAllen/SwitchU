@@ -1,0 +1,749 @@
+#include "MathLockOverlay.hpp"
+
+#include "core/DebugLog.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <ctime>
+#include <string>
+#include <vector>
+
+namespace switchu::mathlock {
+namespace {
+
+constexpr const char* kConfigPath = "sdmc:/config/mathlock/config.ini";
+constexpr const char* kReviewPath = "sdmc:/config/mathlock/review.ini";
+constexpr const char* kBankDir    = "sdmc:/config/mathlock/";
+
+const nxui::Color kBgTop(0.055f, 0.085f, 0.155f, 0.97f);
+const nxui::Color kBgBottom(0.02f, 0.03f, 0.055f, 0.97f);
+const nxui::Color kCard(0.095f, 0.12f, 0.17f, 0.97f);
+const nxui::Color kCardEdge(1.f, 1.f, 1.f, 0.10f);
+const nxui::Color kText(0.97f, 0.98f, 1.f, 1.f);
+const nxui::Color kMuted(0.72f, 0.77f, 0.84f, 0.92f);
+const nxui::Color kKey(0.14f, 0.175f, 0.24f, 1.f);
+const nxui::Color kKeyFocus(0.27f, 0.47f, 0.78f, 1.f);
+const nxui::Color kGood(0.36f, 0.82f, 0.55f, 1.f);
+const nxui::Color kGoodBg(0.09f, 0.28f, 0.17f, 0.94f);
+const nxui::Color kWarn(0.98f, 0.66f, 0.32f, 1.f);
+const nxui::Color kWarnBg(0.32f, 0.19f, 0.08f, 0.94f);
+
+const char* kPadLabels[12] = {
+    "1", "2", "3", "4", "5", "6", "7", "8", "9", "<-", "0", "确定"
+};
+
+uint64_t nowNs() {
+    struct timespec ts {};
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return static_cast<uint64_t>(ts.tv_sec) * ML_NS_PER_SEC +
+           static_cast<uint64_t>(ts.tv_nsec);
+}
+
+bool navPressed(nxui::Input& input, nxui::Button dpad, nxui::Button lStick,
+                nxui::Button rStick) {
+    return input.isDown(dpad) || input.isDown(lStick) || input.isDown(rStick);
+}
+
+std::string answerText(const MlQuestion& q) {
+    if (q.answer_type == ML_ANSWER_CHOICE && q.answer >= 1 && q.answer <= 4)
+        return std::string(1, static_cast<char>('A' + q.answer - 1));
+    char buf[24];
+    std::snprintf(buf, sizeof(buf), "%d", static_cast<int>(q.answer));
+    return std::string(buf);
+}
+
+/// Greedy UTF-8 line wrap based on nxui::Font::measure().
+std::vector<std::string> wrapLines(nxui::Font* f, const std::string& text,
+                                   float maxWidth, float scale) {
+    std::vector<std::string> out;
+    if (!f || text.empty()) {
+        out.push_back(text);
+        return out;
+    }
+    std::string line;
+    size_t i = 0;
+    while (i < text.size()) {
+        const unsigned char c = static_cast<unsigned char>(text[i]);
+        size_t len = c < 0x80 ? 1 : (c < 0xE0 ? 2 : (c < 0xF0 ? 3 : 4));
+        if (i + len > text.size()) len = 1;
+        const std::string ch = text.substr(i, len);
+        i += len;
+        if (ch == "\n") {
+            out.push_back(line);
+            line.clear();
+            continue;
+        }
+        if (ch == "\r") continue;
+        if (line.empty() && ch == " ") continue;
+        const std::string cand = line + ch;
+        if (!line.empty() && f->measure(cand).x * scale > maxWidth) {
+            out.push_back(line);
+            line = ch == " " ? std::string() : ch;
+        } else {
+            line = cand;
+        }
+    }
+    if (!line.empty() || out.empty()) out.push_back(line);
+    return out;
+}
+
+void drawTextCentered(nxui::Renderer& ren, nxui::Font* f, const std::string& s,
+                      float cx, float cy, const nxui::Color& col, float scale = 1.f) {
+    if (!f || s.empty()) return;
+    const auto m = f->measure(s);
+    f->draw(ren, s, {cx - m.x * scale * 0.5f, cy - m.y * scale * 0.5f}, col, scale);
+}
+
+} // namespace
+
+MathLockOverlay::MathLockOverlay() {
+    setVisible(false);
+    setFocusable(true);
+    setLiquidGlassEnabled(false);
+    setForceLiquidGlass(false);
+    setBlurEnabled(false);
+    setFrameworkTouchEnabled(false);
+    // Swallow FocusManager actions; real input handling lives in handleInput().
+    auto swallow = []() {};
+    for (auto b : {nxui::Button::A, nxui::Button::B, nxui::Button::X, nxui::Button::Y,
+                   nxui::Button::Plus, nxui::Button::Minus,
+                   nxui::Button::DUp, nxui::Button::DDown,
+                   nxui::Button::DLeft, nxui::Button::DRight,
+                   nxui::Button::LStickU, nxui::Button::LStickD,
+                   nxui::Button::LStickL, nxui::Button::LStickR,
+                   nxui::Button::RStickU, nxui::Button::RStickD,
+                   nxui::Button::RStickL, nxui::Button::RStickR,
+                   nxui::Button::L, nxui::Button::R,
+                   nxui::Button::ZL, nxui::Button::ZR}) {
+        addAction(static_cast<std::uint64_t>(b), swallow);
+    }
+}
+
+bool MathLockOverlay::configEnabled() {
+    MlConfig cfg;
+    if (ml_config_load(&cfg, kConfigPath) != 0) return false;
+    return cfg.enabled != 0;
+}
+
+void MathLockOverlay::setFonts(nxui::Font* body, nxui::Font* small) {
+    m_font = body;
+    m_smallFont = small;
+}
+
+void MathLockOverlay::setCanvasSize(float w, float h) {
+    m_canvasW = w > 1.f ? w : 1280.f;
+    m_canvasH = h > 1.f ? h : 720.f;
+    setRect({0.f, 0.f, m_canvasW, m_canvasH});
+}
+
+bool MathLockOverlay::begin(bool resumeIntent) {
+    if (ml_config_load(&m_cfg, kConfigPath) != 0) return false;
+    if (!m_cfg.enabled) return false;
+    if (resumeIntent && !m_cfg.lock_on_wake) return false;
+
+    m_resume = resumeIntent;
+    ml_review_init(&m_book);
+    ml_review_load(&m_book, kReviewPath);
+    m_rt = MlRuntime{};
+    ml_runtime_reset(&m_rt, &m_cfg, nowNs());
+
+    m_toast.clear();
+    m_toastLeft = 0.f;
+    m_shake = 0.f;
+    startRound();
+
+    m_active = true;
+    setVisible(true);
+    m_waitRelease = true;
+    m_suppressOpenTouch = true;
+    DebugLog::log("[mathlock] gate open resume=%d grade=%u Q=%u min=%u subject_mask=0x%02x",
+                  resumeIntent ? 1 : 0, static_cast<unsigned>(m_cfg.grade),
+                  static_cast<unsigned>(m_cfg.questions_per_unlock),
+                  static_cast<unsigned>(m_cfg.min_correct_to_play),
+                  static_cast<unsigned>(m_cfg.subject_mask));
+    return true;
+}
+
+void MathLockOverlay::startRound() {
+    const uint64_t now = nowNs();
+    ml_challenge_begin(&m_rt, &m_cfg, now);
+    m_correct = 0;
+    m_wrong = 0;
+    m_answered = 0;
+    m_roundCorrect = 0;
+    m_pendingUnlock = false;
+    m_pendingRoundFailed = false;
+    m_phase = Phase::Answering;
+    m_phaseTimer = 0.f;
+    m_feedbackLeft = 0.f;
+    m_feedbackCorrect = false;
+    m_feedbackText.clear();
+    refreshQuestion();
+}
+
+void MathLockOverlay::refreshQuestion() {
+    ml_question_for_app(&m_q, &m_cfg, &m_rt, kBankDir);
+    m_input.clear();
+    m_padFocus = 11;
+    m_choiceFocus = 0;
+}
+
+void MathLockOverlay::finish(bool ok) {
+    if (!m_active) return;
+    m_active = false;
+    setVisible(false);
+    m_input.clear();
+    if (!ok) return;
+    const bool resume = m_resume;
+    DebugLog::log("[mathlock] gate passed resume=%d", resume ? 1 : 0);
+    if (m_onSfx) m_onSfx(true);
+    auto cb = m_onDone;
+    if (cb) cb(resume);
+}
+
+void MathLockOverlay::openParentGate() {
+    if (m_cfg.passcode_hash == 0) {
+        m_toast = "还没有设置家长密码";
+        m_toastLeft = 1.6f;
+        return;
+    }
+    m_phase = Phase::ParentPin;
+    m_phaseTimer = 0.f;
+    m_input.clear();
+    m_padFocus = 11;
+    m_toast.clear();
+    m_toastLeft = 0.f;
+}
+
+void MathLockOverlay::submitParentPin() {
+    if (m_input.empty()) {
+        m_toast = "请先输入家长密码";
+        m_toastLeft = 1.2f;
+        return;
+    }
+    const uint32_t h = ml_config_hash_passcode(m_input.c_str());
+    if (m_cfg.passcode_hash != 0 && h == m_cfg.passcode_hash) {
+        finish(true);
+        return;
+    }
+    m_toast = "家长密码不正确";
+    m_toastLeft = 1.4f;
+    m_shake = 1.f;
+    m_input.clear();
+    if (m_onSfx) m_onSfx(false);
+}
+
+void MathLockOverlay::submitAnswer(int32_t value) {
+    if (m_phase != Phase::Answering) return;
+    const uint64_t now = nowNs();
+    int unlocked = 0;
+    const int res = ml_answer_submit_bank(&m_rt, &m_cfg, value, now, &unlocked, kBankDir);
+    if (res < 0) return;
+    std::snprintf(m_rt.last_prompt, sizeof(m_rt.last_prompt), "%s", m_q.prompt);
+
+    if (res == 1) {
+        m_correct++;
+        m_feedbackCorrect = true;
+        m_feedbackText = "答对了！";
+        if (m_onSfx) m_onSfx(true);
+    } else {
+        m_wrong++;
+        m_feedbackCorrect = false;
+        m_feedbackText = std::string("答错了，正确答案是 ") + answerText(m_q);
+        if (m_onSfx) m_onSfx(false);
+        m_shake = 1.f;
+        if (ml_review_add(&m_book, &m_q) >= 0)
+            ml_review_save(&m_book, kReviewPath);
+    }
+    m_answered++;
+    m_phase = Phase::Feedback;
+    m_phaseTimer = 0.f;
+    m_feedbackLeft = res == 1 ? 0.95f : 1.9f;
+    m_pendingUnlock = unlocked != 0;
+    m_pendingRoundFailed = !m_pendingUnlock && m_answered >= static_cast<int>(m_cfg.questions_per_unlock);
+    m_input.clear();
+}
+
+void MathLockOverlay::advanceAfterFeedback() {
+    if (m_pendingUnlock) {
+        m_phase = Phase::Unlocked;
+        m_phaseTimer = 0.f;
+        return;
+    }
+    if (m_pendingRoundFailed) {
+        m_roundCorrect = m_correct;
+        m_phase = Phase::RoundFailed;
+        m_phaseTimer = 0.f;
+        DebugLog::log("[mathlock] round failed correct=%d need=%u",
+                      m_correct, static_cast<unsigned>(m_cfg.min_correct_to_play));
+        return;
+    }
+    refreshQuestion();
+    m_phase = Phase::Answering;
+    m_phaseTimer = 0.f;
+}
+
+void MathLockOverlay::handlePadKey(int key) {
+    if (m_phase == Phase::ParentPin) {
+        if (key >= 0) {
+            if (m_input.size() < 8) m_input.push_back(static_cast<char>('0' + key));
+        } else if (key == -1) {
+            if (!m_input.empty()) m_input.pop_back();
+        } else if (key == -2) {
+            submitParentPin();
+        }
+        return;
+    }
+    if (m_phase != Phase::Answering) return;
+    if (key >= 0) {
+        if (m_input.size() < 6) m_input.push_back(static_cast<char>('0' + key));
+    } else if (key == -1) {
+        if (!m_input.empty()) m_input.pop_back();
+    } else if (key == -2) {
+        if (m_input.empty()) {
+            m_toast = "请先输入答案";
+            m_toastLeft = 1.2f;
+            return;
+        }
+        submitAnswer(std::atoi(m_input.c_str()));
+    }
+}
+
+int MathLockOverlay::hitPadKey(float x, float y) const {
+    const float keyW = 136.f, keyH = 64.f, gap = 12.f;
+    const float totalW = 3.f * keyW + 2.f * gap;
+    const float x0 = (m_canvasW - totalW) * 0.5f;
+    const float y0 = 362.f;
+    for (int i = 0; i < 12; i++) {
+        const float rx = x0 + (i % 3) * (keyW + gap);
+        const float ry = y0 + (i / 3) * (keyH + gap);
+        if (x >= rx && x <= rx + keyW && y >= ry && y <= ry + keyH)
+            return i;
+    }
+    return -1;
+}
+
+int MathLockOverlay::hitChoice(float x, float y) const {
+    const float x0 = 64.f, y0 = 286.f;
+    const float w = (m_canvasW - 128.f - 36.f) * 0.5f;
+    const float h = 108.f, gapY = 16.f;
+    for (int i = 0; i < 4; i++) {
+        const float rx = x0 + (i % 2) * (w + 36.f);
+        const float ry = y0 + (i / 2) * (h + gapY);
+        if (x >= rx && x <= rx + w && y >= ry && y <= ry + h)
+            return i;
+    }
+    return -1;
+}
+
+bool MathLockOverlay::hitParentButton(float x, float y) const {
+    return x >= m_canvasW - 176.f && x <= m_canvasW - 56.f && y >= 18.f && y <= 60.f;
+}
+
+void MathLockOverlay::handlePadInput(nxui::Input& input, bool touchLive) {
+    using B = nxui::Button;
+    auto press = [this](int hit) {
+        m_padFocus = hit;
+        handlePadKey(hit < 9 ? hit + 1 : (hit == 9 ? -1 : (hit == 10 ? 0 : -2)));
+    };
+
+    if (touchLive && input.touchDown()) {
+        const int hit = hitPadKey(input.touchX(), input.touchY());
+        if (hit >= 0) {
+            press(hit);
+            return;
+        }
+    }
+    if (navPressed(input, B::DLeft, B::LStickL, B::RStickL))
+        m_padFocus = (m_padFocus % 3 == 0) ? m_padFocus + 2 : m_padFocus - 1;
+    if (navPressed(input, B::DRight, B::LStickR, B::RStickR))
+        m_padFocus = (m_padFocus % 3 == 2) ? m_padFocus - 2 : m_padFocus + 1;
+    if (navPressed(input, B::DUp, B::LStickU, B::RStickU))
+        m_padFocus = (m_padFocus < 3) ? m_padFocus + 9 : m_padFocus - 3;
+    if (navPressed(input, B::DDown, B::LStickD, B::RStickD))
+        m_padFocus = (m_padFocus >= 9) ? m_padFocus - 9 : m_padFocus + 3;
+    m_padFocus = std::clamp(m_padFocus, 0, 11);
+    if (input.isDown(B::A)) press(m_padFocus);
+    if (input.isDown(B::Y)) handlePadKey(-1);
+}
+
+void MathLockOverlay::handleInput(nxui::Input& input) {
+    if (!m_active) return;
+
+    // Drop the button that opened us (swipe tap / A) until released.
+    if (m_waitRelease) {
+        using B = nxui::Button;
+        const bool stillHeld =
+            input.isHeld(B::A) || input.isHeld(B::B) || input.isHeld(B::X) ||
+            input.isHeld(B::Y) || input.isHeld(B::Plus) || input.isHeld(B::Minus) ||
+            input.isHeld(B::L) || input.isHeld(B::R) ||
+            input.isHeld(B::ZL) || input.isHeld(B::ZR);
+        if (stillHeld) return;
+        m_waitRelease = false;
+    }
+    // Ignore the touch contact that was already down when the gate opened.
+    if (m_suppressOpenTouch) {
+        if (input.isTouching() || input.touchDown()) {
+            if (input.touchUp() || !input.isTouching()) m_suppressOpenTouch = false;
+        } else {
+            m_suppressOpenTouch = false;
+        }
+    }
+    const bool touchLive = !m_suppressOpenTouch;
+    using B = nxui::Button;
+
+    switch (m_phase) {
+    case Phase::Feedback:
+        if (m_phaseTimer > 0.25f &&
+            ((touchLive && input.touchDown()) || input.isDown(B::A) || input.isDown(B::Plus))) {
+            m_feedbackLeft = 0.f;
+            advanceAfterFeedback();
+        }
+        return;
+    case Phase::RoundFailed:
+        if ((touchLive && input.touchDown()) || input.isDown(B::A) || input.isDown(B::Plus))
+            startRound();
+        return;
+    case Phase::Unlocked:
+        return;
+    case Phase::ParentPin:
+        if (input.isDown(B::B) || input.isDown(B::Minus)) {
+            m_phase = Phase::Answering;
+            m_input.clear();
+            m_toast.clear();
+            m_toastLeft = 0.f;
+            return;
+        }
+        handlePadInput(input, touchLive);
+        return;
+    case Phase::Answering:
+        break;
+    }
+
+    if (touchLive && input.touchDown() && hitParentButton(input.touchX(), input.touchY())) {
+        openParentGate();
+        return;
+    }
+
+    if (m_q.answer_type == ML_ANSWER_CHOICE) {
+        if (touchLive && input.touchDown()) {
+            const int hit = hitChoice(input.touchX(), input.touchY());
+            if (hit >= 0) {
+                m_choiceFocus = hit;
+                submitAnswer(hit + 1);
+            }
+            return;
+        }
+        if (navPressed(input, B::DUp, B::LStickU, B::RStickU) ||
+            navPressed(input, B::DLeft, B::LStickL, B::RStickL))
+            m_choiceFocus = (m_choiceFocus + 3) % 4;
+        if (navPressed(input, B::DDown, B::LStickD, B::RStickD) ||
+            navPressed(input, B::DRight, B::LStickR, B::RStickR))
+            m_choiceFocus = (m_choiceFocus + 1) % 4;
+        if (input.isDown(B::A)) submitAnswer(m_choiceFocus + 1);
+        return;
+    }
+
+    handlePadInput(input, touchLive);
+}
+
+void MathLockOverlay::update(float dt) {
+    if (!m_active) return;
+    m_phaseTimer += dt;
+    if (m_shake > 0.f) m_shake = std::max(0.f, m_shake - dt * 4.f);
+    if (m_toastLeft > 0.f) m_toastLeft = std::max(0.f, m_toastLeft - dt);
+
+    if (m_phase == Phase::Feedback && m_feedbackLeft > 0.f) {
+        m_feedbackLeft -= dt;
+        if (m_feedbackLeft <= 0.f) {
+            m_feedbackLeft = 0.f;
+            advanceAfterFeedback();
+            return;
+        }
+    }
+    if (m_phase == Phase::Unlocked && m_phaseTimer >= 0.9f) {
+        finish(true);
+        return;
+    }
+    if (m_phase == Phase::Answering && m_cfg.question_timeout_sec > 0 &&
+        m_rt.question_deadline_ns != 0) {
+        const uint64_t now = nowNs();
+        if (now >= m_rt.question_deadline_ns) {
+            // Timeout counts as a wrong answer in the core state machine.
+            if (ml_state_tick(&m_rt, &m_cfg, now)) {
+                m_wrong++;
+                m_answered++;
+                if (ml_review_add(&m_book, &m_q) >= 0)
+                    ml_review_save(&m_book, kReviewPath);
+                m_feedbackCorrect = false;
+                m_feedbackText = std::string("时间到，正确答案是 ") + answerText(m_q);
+                m_phase = Phase::Feedback;
+                m_phaseTimer = 0.f;
+                m_feedbackLeft = 1.9f;
+                m_shake = 1.f;
+                m_pendingUnlock = m_rt.state == ML_PLAYING;
+                m_pendingRoundFailed = !m_pendingUnlock &&
+                    m_answered >= static_cast<int>(m_cfg.questions_per_unlock);
+            }
+        }
+    }
+}
+
+/* ---------------- Rendering ---------------- */
+
+void MathLockOverlay::drawBackdrop(nxui::Renderer& ren) {
+    ren.drawGradientRect({0.f, 0.f, m_canvasW, m_canvasH}, kBgTop, kBgBottom);
+}
+
+void MathLockOverlay::drawHeader(nxui::Renderer& ren, const char* title,
+                                 const std::string& right) {
+    const float shakeX = m_shake > 0.f ? std::sin(m_shake * 40.f) * 6.f * m_shake : 0.f;
+    if (m_font) {
+        m_font->draw(ren, title, {56.f + shakeX, 20.f}, kText, 1.f);
+    }
+    if (m_smallFont && !right.empty()) {
+        const auto m = m_smallFont->measure(right);
+        m_smallFont->draw(ren, right, {m_canvasW - 196.f - m.x, 32.f}, kMuted);
+    }
+}
+
+void MathLockOverlay::drawQuestion(nxui::Renderer& ren) {
+    const float shakeX = m_shake > 0.f ? std::sin(m_shake * 40.f) * 5.f * m_shake : 0.f;
+    const nxui::Rect card{56.f + shakeX, 78.f, m_canvasW - 112.f, 176.f};
+    ren.drawRoundedRect(card, kCard, 22.f);
+    ren.drawRoundedRectOutline(card, kCardEdge, 22.f, 1.5f);
+
+    auto* font = m_font;
+    if (!font) return;
+    const float areaX = card.x + 40.f;
+    const float areaY = card.y + 18.f;
+    const float areaW = card.width - 80.f;
+    const float areaH = card.height - 36.f;
+    const float baseH = std::max(12.f, font->measure("国字Ag").y);
+
+    const float scales[] = {1.0f, 0.92f, 0.84f, 0.76f, 0.68f, 0.6f};
+    for (float s : scales) {
+        auto lines = wrapLines(font, m_q.prompt, areaW, s);
+        const float lh = baseH * s * 1.22f;
+        if (lines.size() * lh <= areaH || s <= 0.6f) {
+            float y = areaY + (areaH - lines.size() * lh) * 0.5f;
+            for (const auto& l : lines) {
+                const auto m = font->measure(l);
+                font->draw(ren, l, {areaX + (areaW - m.x * s) * 0.5f, y}, kText, s);
+                y += lh;
+            }
+            break;
+        }
+    }
+
+    // Parent PIN entry button (top-right pill).
+    if (m_phase == Phase::Answering || m_phase == Phase::Feedback) {
+        const nxui::Rect pr{m_canvasW - 176.f, 18.f, 120.f, 42.f};
+        ren.drawRoundedRect(pr, nxui::Color(0.12f, 0.15f, 0.21f, 0.95f), 21.f);
+        ren.drawRoundedRectOutline(pr, kCardEdge, 21.f, 1.f);
+        drawTextCentered(ren, m_smallFont ? m_smallFont : font, "家长", pr.x + pr.width * 0.5f,
+                         pr.y + pr.height * 0.5f, kMuted, 0.95f);
+    }
+}
+
+void MathLockOverlay::drawChoices(nxui::Renderer& ren) {
+    auto* font = m_font;
+    if (!font) return;
+    const float x0 = 64.f, y0 = 286.f;
+    const float w = (m_canvasW - 128.f - 36.f) * 0.5f;
+    const float h = 108.f, gapY = 16.f;
+    const float baseH = std::max(12.f, font->measure("国字Ag").y);
+
+    for (int i = 0; i < 4; i++) {
+        const nxui::Rect r{x0 + (i % 2) * (w + 36.f), y0 + (i / 2) * (h + gapY), w, h};
+        const bool focus = (i == m_choiceFocus) && (m_phase == Phase::Answering);
+        ren.drawRoundedRect(r, focus ? kKeyFocus : kKey, 18.f);
+        ren.drawRoundedRectOutline(r, focus ? nxui::Color(0.8f, 0.9f, 1.f, 0.9f) : kCardEdge,
+                                   18.f, focus ? 2.f : 1.f);
+
+        const float cx = r.x + 46.f;
+        const float cy = r.y + r.height * 0.5f;
+        ren.drawCircle({cx, cy}, 21.f,
+                       focus ? nxui::Color(1.f, 1.f, 1.f, 0.95f) : nxui::Color(0.28f, 0.34f, 0.44f, 1.f));
+        char letter[2] = {static_cast<char>('A' + i), 0};
+        drawTextCentered(ren, font, letter, cx, cy,
+                         focus ? nxui::Color(0.10f, 0.22f, 0.42f, 1.f) : kText, 0.82f);
+
+        const float tx = r.x + 80.f;
+        const float tw = r.width - 100.f;
+        const float scales[] = {1.0f, 0.9f, 0.8f, 0.72f, 0.64f};
+        for (float s : scales) {
+            auto lines = wrapLines(font, m_q.options[i], tw, s);
+            const float lh = baseH * s * 1.12f;
+            if ((lines.size() <= 3 && lines.size() * lh <= r.height - 16.f) || s <= 0.64f) {
+                float y = r.y + (r.height - lines.size() * lh) * 0.5f;
+                for (const auto& l : lines) {
+                    font->draw(ren, l, {tx, y}, kText, s);
+                    y += lh;
+                }
+                break;
+            }
+        }
+    }
+}
+
+void MathLockOverlay::drawNumberPad(nxui::Renderer& ren, const std::string& value,
+                                    bool masked) {
+    auto* font = m_font;
+    if (!font) return;
+
+    const nxui::Rect box{(m_canvasW - 520.f) * 0.5f, 274.f, 520.f, 66.f};
+    ren.drawRoundedRect(box, nxui::Color(0.10f, 0.125f, 0.18f, 0.95f), 16.f);
+    ren.drawRoundedRectOutline(box, kCardEdge, 16.f, 1.5f);
+
+    std::string shown;
+    if (masked) shown.assign(value.size(), '*');
+    else shown = value;
+    const float cx = box.x + box.width * 0.5f;
+    const float cy = box.y + box.height * 0.5f;
+    if (shown.empty()) {
+        drawTextCentered(ren, m_smallFont ? m_smallFont : font,
+                         masked ? "请输入家长密码" : "在这里输入答案", cx, cy, kMuted, 0.95f);
+    } else {
+        drawTextCentered(ren, font, shown + (masked ? "" : "_"), cx, cy, kText, 1.05f);
+    }
+
+    const float keyW = 136.f, keyH = 64.f, gap = 12.f;
+    const float totalW = 3.f * keyW + 2.f * gap;
+    const float x0 = (m_canvasW - totalW) * 0.5f;
+    const float y0 = 362.f;
+    for (int i = 0; i < 12; i++) {
+        const nxui::Rect r{x0 + (i % 3) * (keyW + gap), y0 + (i / 3) * (keyH + gap), keyW, keyH};
+        const bool focus = (i == m_padFocus);
+        ren.drawRoundedRect(r, focus ? kKeyFocus : kKey, 14.f);
+        ren.drawRoundedRectOutline(r, focus ? nxui::Color(0.8f, 0.9f, 1.f, 0.85f) : kCardEdge,
+                                   14.f, focus ? 2.f : 1.f);
+        const char* label = kPadLabels[i];
+        const bool chinese = (i == 11);
+        auto* f = chinese ? (m_smallFont ? m_smallFont : font) : font;
+        drawTextCentered(ren, f, label, r.x + r.width * 0.5f, r.y + r.height * 0.5f,
+                         kText, chinese ? 0.95f : 0.95f);
+    }
+}
+
+void MathLockOverlay::drawFeedback(nxui::Renderer& ren) {
+    auto* font = m_font ? m_font : m_smallFont;
+    if (!font || m_feedbackText.empty()) return;
+    const float scale = 1.1f;
+    const auto m = font->measure(m_feedbackText);
+    const float pillW = m.x * scale + 72.f;
+    const float pillH = 58.f;
+    const nxui::Rect pill{(m_canvasW - pillW) * 0.5f, 556.f, pillW, pillH};
+    ren.drawRoundedRect(pill, m_feedbackCorrect ? kGoodBg : kWarnBg, 29.f);
+    ren.drawRoundedRectOutline(pill, m_feedbackCorrect ? kGood : kWarn, 29.f, 1.8f);
+    drawTextCentered(ren, font, m_feedbackText, m_canvasW * 0.5f, pill.y + pillH * 0.5f,
+                     m_feedbackCorrect ? kGood : kWarn, scale);
+}
+
+void MathLockOverlay::drawToast(nxui::Renderer& ren, const std::string& msg) {
+    auto* font = m_smallFont ? m_smallFont : m_font;
+    if (!font || msg.empty()) return;
+    const auto m = font->measure(msg);
+    const float pillW = m.x + 44.f;
+    const float pillH = 44.f;
+    const nxui::Rect pill{(m_canvasW - pillW) * 0.5f, 566.f, pillW, pillH};
+    ren.drawRoundedRect(pill, nxui::Color(0.14f, 0.17f, 0.24f, 0.96f), 22.f);
+    drawTextCentered(ren, font, msg, m_canvasW * 0.5f, pill.y + pillH * 0.5f, kText, 1.f);
+}
+
+void MathLockOverlay::drawRoundFailed(nxui::Renderer& ren) {
+    drawBackdrop(ren);
+    const nxui::Rect card{(m_canvasW - 840.f) * 0.5f, (m_canvasH - 320.f) * 0.5f, 840.f, 320.f};
+    ren.drawRoundedRect(card, kCard, 26.f);
+    ren.drawRoundedRectOutline(card, kCardEdge, 26.f, 1.5f);
+    auto* font = m_font;
+    auto* small = m_smallFont ? m_smallFont : m_font;
+    const float cx = m_canvasW * 0.5f;
+    if (font) {
+        drawTextCentered(ren, font, "这一轮还没通过", cx, card.y + 74.f, kText, 1.2f);
+        char line[128];
+        std::snprintf(line, sizeof(line), "答对 %d 题，需要至少 %u 题才能解锁",
+                      m_roundCorrect, static_cast<unsigned>(m_cfg.min_correct_to_play));
+        drawTextCentered(ren, font, line, cx, card.y + 158.f, kWarn, 1.0f);
+    }
+    if (small) {
+        drawTextCentered(ren, small, "别着急，我们再来一轮", cx, card.y + 216.f, kMuted, 1.f);
+        drawTextCentered(ren, small, "按 A 或点击屏幕继续", cx, card.y + 270.f, kMuted, 0.95f);
+    }
+}
+
+void MathLockOverlay::drawUnlocked(nxui::Renderer& ren) {
+    drawBackdrop(ren);
+    auto* font = m_font;
+    auto* small = m_smallFont ? m_smallFont : m_font;
+    const float cx = m_canvasW * 0.5f;
+    if (font) {
+        drawTextCentered(ren, font, "太棒了，解锁成功！", cx, m_canvasH * 0.5f - 34.f, kGood, 1.35f);
+    }
+    if (small) {
+        char line[96];
+        std::snprintf(line, sizeof(line), "这一轮答对 %d 题", m_correct);
+        drawTextCentered(ren, small, line, cx, m_canvasH * 0.5f + 38.f, kMuted, 1.f);
+        drawTextCentered(ren, small, m_resume ? "正在回到游戏…" : "正在进入主菜单…",
+                         cx, m_canvasH * 0.5f + 78.f, kMuted, 0.95f);
+    }
+}
+
+void MathLockOverlay::drawParent(nxui::Renderer& ren) {
+    drawBackdrop(ren);
+    drawHeader(ren, "家长解锁", "输入家长密码");
+    auto* font = m_font;
+    auto* small = m_smallFont ? m_smallFont : m_font;
+    if (font) {
+        drawTextCentered(ren, font, "请输入家长密码", m_canvasW * 0.5f, 232.f, kText, 1.1f);
+    }
+    drawNumberPad(ren, m_input, true);
+    if (m_toastLeft > 0.f && !m_toast.empty()) drawToast(ren, m_toast);
+    if (small) {
+        const char* hint = "输入后按 确定 · B 键返回答题";
+        const auto m = small->measure(hint);
+        small->draw(ren, hint, {(m_canvasW - m.x) * 0.5f, m_canvasH - 34.f}, kMuted);
+    }
+}
+
+void MathLockOverlay::render(nxui::Renderer& ren) {
+    if (!m_active) return;
+    switch (m_phase) {
+    case Phase::RoundFailed:
+        drawRoundFailed(ren);
+        return;
+    case Phase::Unlocked:
+        drawUnlocked(ren);
+        return;
+    case Phase::ParentPin:
+        drawParent(ren);
+        return;
+    default:
+        break;
+    }
+
+    drawBackdrop(ren);
+    char right[160];
+    const int shown = std::min(m_answered + 1, static_cast<int>(m_cfg.questions_per_unlock));
+    std::snprintf(right, sizeof(right), "%s · 第 %d / %u 题 · 答对 %d",
+                  ml_subject_name(m_q.subject), shown,
+                  static_cast<unsigned>(m_cfg.questions_per_unlock), m_correct);
+    drawHeader(ren, "学习解锁", right);
+    drawQuestion(ren);
+    if (m_q.answer_type == ML_ANSWER_CHOICE) drawChoices(ren);
+    else drawNumberPad(ren, m_input, false);
+
+    if (m_phase == Phase::Feedback) drawFeedback(ren);
+    else if (m_toastLeft > 0.f && !m_toast.empty()) drawToast(ren, m_toast);
+
+    if (m_smallFont) {
+        const char* hint = "方向键移动 · A 确认 · 也可以直接触摸屏幕";
+        const auto m = m_smallFont->measure(hint);
+        m_smallFont->draw(ren, hint, {(m_canvasW - m.x) * 0.5f, m_canvasH - 32.f}, kMuted);
+    }
+}
+
+} // namespace switchu::mathlock

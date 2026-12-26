@@ -26,6 +26,7 @@
 #include "widgets/LockScreen.hpp"
 #include "lockauth/LockAuthStore.hpp"
 #include "lockauth/LockAuthOverlay.hpp"
+#include "mathlock/MathLockOverlay.hpp"
 #include "widgets/AppletButton.hpp"
 #include "widgets/PageIndicator.hpp"
 #include "widgets/ProfileCarouselScreen.hpp"
@@ -926,6 +927,7 @@ private:
     std::shared_ptr<LockScreen> m_lockScreen;
     switchu::lockauth::LockAuthStore m_lockAuthStore;
     std::shared_ptr<switchu::lockauth::LockAuthOverlay> m_lockAuthOverlay;
+    std::shared_ptr<switchu::mathlock::MathLockOverlay> m_mathLockOverlay;
     int m_lockAuthPendingMode = 0; // enroll target while verifying guard
     enum class LockAuthFlow : std::uint8_t {
         None,
@@ -950,6 +952,7 @@ private:
     void handleLockAuthPasswordAccepted(const std::string& value);
     void handleLockAuthPasswordCancelled();
     bool beginLockAuthOverlayOrPassword(switchu::lockauth::Mode mode, bool resumeIntent);
+    bool beginMathLockGate(bool resumeIntent);
     std::vector<switchu::lockfonts::Entry> m_lockClockFontEntries;
     nxui::Widget* m_lockReturnFocus = nullptr;
     std::uint64_t m_lockReturnTitleId = 0;
